@@ -786,8 +786,22 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     };
 
     // cargo "installs" somewhere else: this copy is untouched.
-    let o = run("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n\
-         echo \"$CARGO_BUILD_BUILD_DIR\" > \"$(dirname \"$0\")/build-dir\"\n");
+    // A shared build-dir holding this package's stale build and others'.
+    let build = env.dir.join("shared-build");
+    for keep in ["release/build/serde/abc", "release/.fingerprint/serde-abc"] {
+        fs::create_dir_all(build.join(keep)).unwrap();
+    }
+    for stale in ["release/build/opwallet/abc", "release/.fingerprint/opwallet-abc"] {
+        fs::create_dir_all(build.join(stale)).unwrap();
+    }
+    let o = run(&format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = metadata ]; then\n\
+           echo '{{\"target_directory\":\"/elsewhere\",\"build_directory\":\"{}\"}}'; exit 0\n\
+         fi\n\
+         echo \"$@\" > \"$(dirname \"$0\")/args\"\n",
+        build.display()
+    ));
     assert!(o.status.success(), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("was not replaced"), "{err}");
@@ -795,22 +809,14 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     assert!(!err.contains("Updated."), "{err}");
     assert!(stdout(&o).contains("No Crypto Wallet items"), "carries on: {}", stdout(&o));
     let args = fs::read_to_string(fake_bin.join("args")).unwrap();
-    let args: Vec<&str> = args.split_whitespace().collect();
     assert_eq!(
-        args[..6],
-        [
-            "install",
-            "--locked",
-            "--force",
-            "--git",
-            "https://github.com/chris13524/opwallet",
-            "--target-dir"
-        ]
+        args.trim(),
+        "install --locked --force --git https://github.com/chris13524/opwallet"
     );
-    assert!(args[6].contains("opwallet-install-"), "a build directory of its own: {args:?}");
-    assert!(!Path::new(args[6]).exists(), "removed afterwards");
-    let build_dir = fs::read_to_string(fake_bin.join("build-dir")).unwrap();
-    assert_eq!(build_dir.trim(), args[6], "a configured build.build-dir is not used");
+    assert!(!build.join("release/build/opwallet").exists(), "stale build kept");
+    assert!(!build.join("release/.fingerprint/opwallet-abc").exists(), "stale build kept");
+    assert!(build.join("release/build/serde/abc").exists(), "other packages' builds kept");
+    assert!(build.join("release/.fingerprint/serde-abc").exists());
 
     // cargo replaces it: updated, and the command stops there.
     std::thread::sleep(std::time::Duration::from_millis(1100));

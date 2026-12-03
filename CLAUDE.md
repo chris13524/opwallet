@@ -56,10 +56,11 @@
   the git commit, but the check prefers the commit `cargo install` recorded
   in `.crates2.json` of the install root the running binary sits in (a
   reused build keeps a stale one), and after installing checks the running
-  binary was really replaced. Installs use `--force` and a fresh
-  `--target-dir` (and `CARGO_BUILD_BUILD_DIR`, which `--target-dir` does
-  not move) with no `RUSTC_WRAPPER`, since a shared build dir has
-  installed a stale build under a new commit's record; a record that
+  binary was really replaced. Installs use `--force` and first remove
+  this package's entries from a configured `build.build-dir` (asked of
+  `cargo metadata`): cargo keys a git-installed package there by relative
+  path and reinstalls its previous build under each new commit's record
+  (rust-lang/cargo#13259); a record that
   disagrees with the built commit is reported as such. It
   compares that with GitHub's `main` (only at a
   terminal, or with `OPWALLET_UPDATE_URL` in tests) and offers

@@ -216,29 +216,69 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
     }
 }
 
-/// Install the latest `main`, built from scratch: `--force` because cargo
-/// otherwise skips a commit it believes is installed, and a target
-/// and build directory of its own with no compiler wrapper because a
-/// shared one (`build.build-dir`, `CARGO_TARGET_DIR`, sccache) has handed
-/// back an earlier build under the new commit's name. `build.build-dir`
-/// is not moved by `--target-dir`, only by its environment variable.
+/// Install the latest `main`. `--force` because cargo otherwise skips a
+/// commit it believes is installed. Before that, [`forget_cached_build`].
 fn install() -> Result<()> {
-    let target = std::env::temp_dir().join(format!("opwallet-install-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&target);
+    forget_cached_build();
     let status = std::process::Command::new("cargo")
-        .args(["install", "--locked", "--force", "--git", REPOSITORY, "--target-dir"])
-        .arg(&target)
-        .env("CARGO_BUILD_BUILD_DIR", &target)
-        .env_remove("RUSTC_WRAPPER")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .args(["install", "--locked", "--force", "--git", REPOSITORY])
         .status()
-        .context("could not run cargo");
-    let _ = std::fs::remove_dir_all(&target);
-    let status = status?;
+        .context("could not run cargo")?;
     if !status.success() {
         bail!("cargo install exited with {status}");
     }
     Ok(())
+}
+
+/// cargo builds a `cargo install --git` package as a workspace member,
+/// keyed by its path relative to the checkout, which is the same at every
+/// commit. With a shared `build.build-dir` (or target dir) it then calls
+/// the previous build fresh and reinstalls it under the new commit's record
+/// (rust-lang/cargo#13259, open). Removing just this package's entries makes
+/// cargo compile it again while every dependency stays cached. Best effort:
+/// nothing here stops the install.
+fn forget_cached_build() {
+    let Some(build_dir) = configured_build_dir() else { return };
+    let release = build_dir.join("release");
+    // The build-dir layout files units under build/<package>/<hash>; the
+    // older one keeps fingerprints in .fingerprint/<package>-<hash>.
+    let _ = std::fs::remove_dir_all(release.join("build/opwallet"));
+    if let Ok(entries) = std::fs::read_dir(release.join(".fingerprint")) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("opwallet-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// The build directory cargo would use, when it is configured apart from
+/// the target directory (`build.build-dir`); asked of cargo itself, on an
+/// empty package, so every config file and environment variable counts.
+fn configured_build_dir() -> Option<std::path::PathBuf> {
+    let probe = std::env::temp_dir().join(format!("opwallet-probe-{}", std::process::id()));
+    let ask = || -> Option<std::path::PathBuf> {
+        std::fs::create_dir_all(probe.join("src")).ok()?;
+        std::fs::write(
+            probe.join("Cargo.toml"),
+            "[package]\nname = \"opwallet-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .ok()?;
+        std::fs::write(probe.join("src/lib.rs"), "").ok()?;
+        let out = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps", "--offline"])
+            .arg("--manifest-path")
+            .arg(probe.join("Cargo.toml"))
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let build = v["build_directory"].as_str()?;
+        (Some(build) != v["target_directory"].as_str()).then(|| build.into())
+    };
+    let found = ask();
+    let _ = std::fs::remove_dir_all(&probe);
+    found
 }
 
 #[cfg(test)]
