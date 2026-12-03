@@ -543,11 +543,23 @@ fn list_and_sessions_print_json() {
 /// A one-route stand-in for GitHub's API: answers every request with
 /// `status` and `body`, and counts the requests.
 fn fake_github(status: u16, body: String) -> (String, std::sync::Arc<AtomicUsize>) {
+    let (url, hits, _) = fake_github_paths(status, body);
+    (url, hits)
+}
+
+/// [`fake_github`], also recording each request's path.
+#[allow(clippy::type_complexity)]
+fn fake_github_paths(
+    status: u16,
+    body: String,
+) -> (String, std::sync::Arc<AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = paths.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -557,6 +569,7 @@ fn fake_github(status: u16, body: String) -> (String, std::sync::Arc<AtomicUsize
             assert!(request.starts_with("GET /compare/"), "{request}");
             assert!(request.contains("...main "), "{request}");
             counter.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(request.split(' ').nth(1).unwrap_or("").to_string());
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -565,7 +578,7 @@ fn fake_github(status: u16, body: String) -> (String, std::sync::Arc<AtomicUsize
             );
         }
     });
-    (url, hits)
+    (url, hits, paths)
 }
 
 #[test]
@@ -620,4 +633,49 @@ fn startup_says_nothing_when_up_to_date_or_unknown_to_github() {
         assert!(!stderr(&o).contains("update check"), "{}", stderr(&o));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
+}
+
+/// What `cargo install` recorded is what is installed: a binary that cargo
+/// installed from a newer commit than the one its build script saw (a
+/// reused build) must not offer that same commit forever.
+#[cfg(unix)]
+#[test]
+fn update_check_asks_about_the_commit_cargo_installed() {
+    let env = Env::new();
+    let cargo_home = env.dir.join("cargo-home");
+    fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    let exe = cargo_home.join("bin/opwallet");
+    fs::copy(env!("CARGO_BIN_EXE_opwallet"), &exe).unwrap();
+    let installed = "c".repeat(40);
+    let record = serde_json::json!({ "installs": {
+        "something-else 1.0.0 (git+https://github.com/example/other#aaaaaaa)": { "bins": ["opwallet"] },
+        format!("opwallet 0.1.0 (git+https://github.com/chris13524/opwallet#{installed})"):
+            { "bins": ["opwallet", "wcapp"] },
+    }});
+    fs::write(cargo_home.join(".crates2.json"), record.to_string()).unwrap();
+    let (url, _, paths) =
+        fake_github_paths(200, r#"{"status":"identical","ahead_by":0,"commits":[]}"#.into());
+    let o = Command::new(&exe)
+        .arg("list")
+        .env("CARGO_HOME", &cargo_home)
+        .env("OPWALLET_UPDATE_URL", &url)
+        .env("OPWALLET_OP_BIN", Env::fake_op())
+        .env("FAKE_OP_DIR", &env.dir)
+        .env("OPWALLET_STATE_DIR", env.dir.join("state"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(*paths.lock().unwrap(), vec![format!("/compare/{installed}...main")]);
+
+    // Not installed by cargo (here: run from the build directory): the
+    // build's own commit.
+    let (url, _, paths) =
+        fake_github_paths(200, r#"{"status":"identical","ahead_by":0,"commits":[]}"#.into());
+    let o = env.run_with(
+        &["list"],
+        &[("OPWALLET_UPDATE_URL", url.as_str()), ("CARGO_HOME", cargo_home.to_str().unwrap())],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let path = paths.lock().unwrap()[0].clone();
+    assert!(!path.contains(&installed), "{path}");
 }

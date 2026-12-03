@@ -53,7 +53,9 @@
   `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market
   and a nonce-ordered pool) cover it end to end.
 - `src/update.rs` + `build.rs`: startup update check. `build.rs` records
-  the git commit; the check compares it with GitHub's `main` (only at a
+  the git commit, but the check prefers the commit `cargo install` recorded
+  in `$CARGO_HOME/.crates2.json` (a reused build keeps a stale one); it
+  compares that with GitHub's `main` (only at a
   terminal, or with `OPWALLET_UPDATE_URL` in tests) and offers
   `cargo install --git`.
 - `src/cli/`: both programs' command lines. Shared arguments are defined

@@ -17,7 +17,9 @@ use serde_json::Value;
 
 pub const REPOSITORY: &str = "https://github.com/chris13524/opwallet";
 const API: &str = "https://api.github.com/repos/chris13524/opwallet";
-/// Commit this build came from, when built from a git checkout.
+/// Commit this build came from, when built from a git checkout. Only a
+/// fallback: a build cargo reused from an earlier install keeps the commit
+/// its build script saw then (see [`installed_commit`]).
 pub const BUILT_COMMIT: Option<&str> = option_env!("OPWALLET_GIT_COMMIT");
 /// Changelog lines shown before "and N more".
 const CHANGELOG_LINES: usize = 20;
@@ -77,6 +79,36 @@ pub fn check(api: &str, built: &str) -> Result<Option<Update>> {
     Ok(parse_compare(&v))
 }
 
+/// The commit `cargo install` recorded for `program`, when the running
+/// binary is the one it installed (it is in `$CARGO_HOME/bin`). That record
+/// is what `cargo install` itself compares against, so asking about it
+/// never offers an update cargo would refuse as already installed.
+pub fn installed_commit(program: &str) -> Option<String> {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")))?;
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if exe.parent()? != home.join("bin").canonicalize().ok()? {
+        return None;
+    }
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".crates2.json")).ok()?).ok()?;
+    commit_in_record(&record, program)
+}
+
+/// Find `program` installed from this repository in a `.crates2.json`.
+pub fn commit_in_record(record: &Value, program: &str) -> Option<String> {
+    let source = format!("(git+{REPOSITORY}");
+    record["installs"].as_object()?.iter().find_map(|(id, install)| {
+        let bins = install["bins"].as_array()?;
+        if !id.contains(&source) || !bins.iter().any(|b| b == program) {
+            return None;
+        }
+        let rev = id.rsplit_once('#')?.1.trim_end_matches(')');
+        (rev.len() >= 7 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| rev.to_string())
+    })
+}
+
 /// What the prompt shows: the changelog and the command.
 pub fn describe(program: &str, update: &Update) -> String {
     let mut out = format!(
@@ -109,8 +141,10 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
     if api.is_none() && !interactive {
         return;
     }
-    let Some(built) = BUILT_COMMIT else { return };
-    let update = match check(api.as_deref().unwrap_or(API), built) {
+    let Some(built) = installed_commit(program).or(BUILT_COMMIT.map(str::to_string)) else {
+        return;
+    };
+    let update = match check(api.as_deref().unwrap_or(API), &built) {
         Ok(Some(u)) => u,
         Ok(None) => return,
         Err(e) => {
@@ -160,6 +194,23 @@ mod tests {
 
     fn commit(sha: &str, message: &str) -> Value {
         json!({ "sha": sha, "commit": { "message": message } })
+    }
+
+    #[test]
+    fn finds_this_repository_in_cargos_install_record() {
+        let record = json!({ "installs": {
+            "other 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)": { "bins": ["opwallet"] },
+            "fork 0.1.0 (git+https://github.com/someone/opwallet#1111111)": { "bins": ["opwallet"] },
+            format!("opwallet 0.1.0 (git+{REPOSITORY}#c87a278a03ab26609636c4bf037dbf87c43f5c6d)"):
+                { "bins": ["opwallet", "wcapp"] },
+        }});
+        let want = Some("c87a278a03ab26609636c4bf037dbf87c43f5c6d".to_string());
+        assert_eq!(commit_in_record(&record, "opwallet"), want);
+        assert_eq!(commit_in_record(&record, "wcapp"), want);
+        assert_eq!(commit_in_record(&record, "cargo-upgrade"), None);
+        // Installed from a checkout: no commit recorded.
+        let local = json!({ "installs": { "opwallet 0.1.0 (path+file:///src/opwallet)": { "bins": ["opwallet"] } } });
+        assert_eq!(commit_in_record(&local, "opwallet"), None);
     }
 
     #[test]
