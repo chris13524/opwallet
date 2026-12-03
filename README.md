@@ -195,7 +195,8 @@ instead (click a row first to pick which): opwallet asks with the new
 cost, signs the same transaction again at today's fees (1Password
 unlocks) and broadcasts it; it replaces the waiting one under a new hash,
 so the dapp's copy of the old hash will not be mined.
-`opwallet queue --send-now HASH` does the same without a prompt.
+`opwallet queue --send-now HASH` does the same without a prompt. `x`
+drops the picked one after asking (`opwallet queue --drop HASH`).
 
 ### Simulating with Tenderly
 

@@ -626,6 +626,27 @@ impl Service<'_> {
         }
     }
 
+    /// Forget a queued transaction, after asking.
+    fn drop_queued(&mut self, hash: &str) -> Result<()> {
+        let dir = self.store.dir().to_path_buf();
+        let item = queue::Queue::open(&dir)?.get(hash)?;
+        let mut body = queue::describe(&item);
+        body.push_str(if item.broadcasts > 0 {
+            "\n\nopwallet stops rebroadcasting it, but it was already broadcast: nodes that \
+             hold it may still mine it. To be sure it never is, send it now and then \
+             replace it, or send another transaction from this wallet."
+        } else {
+            "\n\nIt was never broadcast, so it will not be mined."
+        });
+        if !self.ui.confirm(&format!("Drop the queued transaction from {}", item.wallet), &body)? {
+            return Ok(());
+        }
+        let dropped = queue::Queue::open(&dir)?.drop_item(&item.hash)?;
+        self.ui.log(&format!("dropped {} from the gas queue", dropped.hash));
+        let _ = self.queue_wake.send(());
+        Ok(())
+    }
+
     /// Sign a queued transaction again at today's fees and send it now.
     fn send_queued_now(&mut self, hash: &str) -> Result<()> {
         let dir = self.store.dir().to_path_buf();
@@ -726,6 +747,7 @@ impl Service<'_> {
                 Ok(())
             }
             UiAction::SendQueuedNow(hash) => self.send_queued_now(&hash),
+            UiAction::DropQueued(hash) => self.drop_queued(&hash),
             UiAction::SwitchAccount(idx) => self.switch_account(idx),
             UiAction::SelectSession(idx) => {
                 self.selected = self.entries().get(idx).cloned();

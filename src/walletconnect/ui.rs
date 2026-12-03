@@ -52,6 +52,8 @@ pub enum UiAction {
     /// Sign the queued transaction with this hash again at today's fees
     /// and send it now.
     SendQueuedNow(String),
+    /// Forget the queued transaction with this hash.
+    DropQueued(String),
 }
 
 /// The answer to a transaction send prompt.
@@ -758,11 +760,11 @@ impl Dashboard {
                 .title(format!(" Gas queue ({waiting} waiting) "))
                 .title_bottom(
                     Line::from(if waiting > 1 {
-                        " s send now (click one to pick) · opwallet queue --drop HASH removes one "
+                        " s send now · x drop (click one to pick) "
                     } else if waiting == 1 {
-                        " s send now · opwallet queue --drop HASH removes one "
+                        " s send now · x drop "
                     } else {
-                        " opwallet queue --drop HASH removes one "
+                        ""
                     })
                     .right_aligned(),
                 ),
@@ -1315,6 +1317,11 @@ impl Ui for Tui {
                             action = UiAction::SendQueuedNow(hash);
                         }
                     }
+                    KeyCode::Char('x') => {
+                        if let Some(hash) = self.dashboard.queue_target() {
+                            action = UiAction::DropQueued(hash);
+                        }
+                    }
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Right | KeyCode::Left => {
                         let n = self.dashboard.sessions.len();
                         if n > 0 {
@@ -1780,7 +1787,7 @@ mod tests {
         let text = draw(&d);
         // Now: 21000 gas at 19.9 + 0.1 gwei; waiting for: at most 3 gwei.
         assert!(text.contains("now 19.9 gwei ($1.26) → sends at ≤ 2.9 gwei ($0.19)"), "{text}");
-        assert!(text.contains("s send now (click one to pick)"), "{text}");
+        assert!(text.contains("s send now · x drop (click one to pick)"), "{text}");
         // The newest waiting one by default; a click picks another; a
         // finished one cannot be picked.
         assert_eq!(d.queue_target(), Some(format!("0x{:064x}", 2)));
@@ -1798,7 +1805,10 @@ mod tests {
         d.queue = vec![Queued { chain: 137, ..item(1, State::Waiting) }];
         d.queue_usd = Some(3000.0);
         assert!(!draw(&d).contains('$'), "{}", draw(&d));
-        assert!(draw(&d).contains(" s send now · "), "{}", draw(&d));
+        assert!(draw(&d).contains(" s send now · x drop "), "{}", draw(&d));
+        d.queue = vec![item(0, State::Mined { block: 5, success: true })];
+        assert_eq!(d.queue_target(), None, "nothing to send or drop");
+        assert!(!draw(&d).contains("x drop"), "{}", draw(&d));
     }
 
     #[test]
