@@ -1,6 +1,6 @@
 //! The gas queue end to end: `send-tx --cheapest` signs for a low base
-//! fee of the window and holds the transaction; `queue --watch` broadcasts
-//! it when the chain's base fee comes down, and settles it once mined.
+//! fee of the window and broadcasts it at once, where a node holds it until
+//! the base fee comes down; `queue --watch` rebroadcasts and settles it.
 
 mod common;
 
@@ -123,7 +123,8 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     let from: Address = ok(&env.run(&["address", "--name", "w"])).parse().unwrap();
     let reads_before = env.seed_reads();
 
-    // Cheapest of the day: signed for 6 gwei + one block's rise + tip, held.
+    // Cheapest of the day: signed for 6 gwei + one block's rise + tip, and
+    // broadcast at once; the node holds it.
     let out = env.send(&["--cheapest", "day"]);
     let day_hash = ok(&out);
     assert!(
@@ -133,8 +134,10 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
         err(&out)
     );
     assert!(err(&out).contains("now 20 gwei"), "{}", err(&out));
-    assert!(err(&out).contains("queued"), "{}", err(&out));
-    assert!(chain.lock().unwrap().sent.is_empty(), "broadcast at 20 gwei");
+    assert!(err(&out).contains(&format!("broadcast early {day_hash}")), "{}", err(&out));
+    assert!(err(&out).contains("rebroadcasts it hourly"), "{}", err(&out));
+    assert_eq!(chain.lock().unwrap().sent.len(), 1, "broadcast at once");
+    assert!(chain.lock().unwrap().mined.is_empty(), "mined at 20 gwei");
     assert_eq!(env.seed_reads(), reads_before + 1, "signed once, up front");
 
     // Cheapest of the week finds the older, deeper dip, and takes the next nonce.
@@ -153,6 +156,7 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     let day = &queued[0];
     assert_eq!(day["hash"], day_hash.as_str());
     assert_eq!(day["state"], "waiting");
+    assert_eq!(day["broadcasts"], 1);
     assert_eq!(day["nonce"], 0);
     assert_eq!(day["wait"], "day");
     let tip = GWEI / 10;
@@ -171,7 +175,8 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     assert_eq!(queued[1]["nonce"], 1);
     assert_eq!(gwei_str(&queued[1]["max_fee"]), 3 * GWEI + 3 * GWEI / 8 + tip);
     let listing = ok(&env.run(&["queue"]));
-    assert!(listing.contains("waiting") && listing.contains("cheapest of the week"), "{listing}");
+    assert!(listing.contains("waiting, sent early (1x)"), "{listing}");
+    assert!(listing.contains("cheapest of the week"), "{listing}");
 
     // A normal send now goes after them, and says so.
     let out = env.send(&[]);
@@ -179,9 +184,15 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     assert!(err(&out).contains("goes after 2 transaction(s)"), "{}", err(&out));
     assert_eq!(decode(chain.lock().unwrap().sent.last().unwrap()).nonce(), 2);
 
-    // Watch the queue while the price falls: 6.5 gwei sends the day's
-    // transaction only; 3 gwei sends the week's, and everything is mined.
+    // The price falls to 6.5 gwei: the node mines the day's transaction on
+    // its own, with no queue running.
     chain.lock().unwrap().next_base_fee = 6_500_000_000;
+    chain.lock().unwrap().mine();
+    assert!(chain.lock().unwrap().mined.contains_key(&day_hash));
+    assert!(!chain.lock().unwrap().mined.contains_key(&week_hash), "week mined at 6.5 gwei");
+
+    // The watcher settles it; 3 gwei lets the week's (and the normal send
+    // behind it) be mined too.
     let mut watch = env
         .cmd(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc])
         .stdout(Stdio::piped())
@@ -190,15 +201,11 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
         .unwrap();
     let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
     let first = lines.next().unwrap().unwrap();
-    assert!(first.contains(&format!("broadcast {day_hash}")), "{first}");
-    assert!(first.contains("base fee 6.5 gwei"), "{first}");
-    let next = lines.next().unwrap().unwrap();
-    assert!(next.contains(&format!("{day_hash} on eip155:1 mined")), "{next}");
+    assert!(first.contains(&format!("{day_hash} on eip155:1 mined")), "{first}");
     std::thread::sleep(Duration::from_millis(2500));
     assert!(!chain.lock().unwrap().mined.contains_key(&week_hash), "week sent at 6.5 gwei");
     chain.lock().unwrap().next_base_fee = 3 * GWEI;
     let rest: Vec<String> = lines.map(Result::unwrap).collect();
-    assert!(rest.iter().any(|l| l.contains(&format!("broadcast {week_hash}"))), "{rest:?}");
     assert!(rest.iter().any(|l| l.contains(&format!("{week_hash} on eip155:1 mined"))), "{rest:?}");
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
@@ -217,6 +224,7 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     let state = chain.lock().unwrap();
     assert_eq!(state.used[&from], 3);
     assert_eq!(state.sent.len(), 3, "each sent once: {:?}", state.sent);
+    assert!(state.pool_is_empty());
     drop(state);
     let queued = env.queue();
     assert!(queued.iter().all(|q| q["state"] == "mined"), "{queued:?}");
@@ -235,18 +243,25 @@ fn a_queued_transaction_whose_nonce_is_used_elsewhere_is_settled_as_replaced() {
     let stdout = ok(&out);
     assert!(stdout.contains(&format!("{hash} on eip155:1 will never be mined")), "{stdout}");
     assert_eq!(env.queue()[0]["state"], "replaced");
-    assert!(chain.lock().unwrap().sent.is_empty());
+    assert!(chain.lock().unwrap().mined.is_empty());
 }
 
 #[test]
 fn queued_transactions_can_be_dropped_and_gas_already_low_sends_at_once() {
     let (url, chain) = market();
+    // A node that refuses a transaction it cannot mine yet: the early
+    // broadcast fails, and nothing holds the nonce.
+    chain.lock().unwrap().refuse_below_base_fee = true;
     let env = Env::new(&url);
     ok(&env.run(&["create", "--name", "w"]));
-    let hash = ok(&env.send(&["--cheapest", "week"]));
+    let out = env.send(&["--cheapest", "week"]);
+    let hash = ok(&out);
+    assert!(err(&out).contains(&format!("could not broadcast {hash}")), "{}", err(&out));
+    assert!(err(&out).contains("rebroadcasts it hourly"), "{}", err(&out));
     let out = env.run(&["queue", "--drop", &hash[..10]]);
     ok(&out);
     assert!(err(&out).contains(&format!("dropped {hash}")), "{}", err(&out));
+    assert!(!err(&out).contains("may still be mined"), "never accepted: {}", err(&out));
     assert!(env.queue().is_empty());
     assert_eq!(ok(&env.run(&["queue"])), "The gas queue is empty.");
     let out = env.run(&["queue", "--drop", "0xdead"]);
@@ -259,6 +274,7 @@ fn queued_transactions_can_be_dropped_and_gas_already_low_sends_at_once() {
     let hash = ok(&out);
     assert!(err(&out).contains(&format!("broadcast {hash}")), "{}", err(&out));
     assert!(!err(&out).contains("queue --watch"), "{}", err(&out));
+    assert!(!err(&out).contains("early"), "{}", err(&out));
     let state = chain.lock().unwrap();
     assert_eq!(state.sent.len(), 1);
     assert_eq!(decode(&state.sent[0]).nonce(), 0);
@@ -276,4 +292,51 @@ fn a_chain_without_a_base_fee_refuses_before_signing() {
     assert_eq!(env.seed_reads(), reads);
     assert!(env.queue().is_empty());
     assert!(chain.lock().unwrap().sent.is_empty());
+}
+
+#[test]
+fn a_transaction_a_node_refused_early_is_broadcast_once_gas_is_low() {
+    let (url, chain) = market();
+    chain.lock().unwrap().refuse_below_base_fee = true;
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let hash = ok(&env.send(&["--cheapest", "day"]));
+    assert!(chain.lock().unwrap().sent.is_empty());
+    assert_eq!(env.queue()[0]["broadcasts"], 0);
+    chain.lock().unwrap().next_base_fee = 6 * GWEI;
+    let out = env.run(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc]);
+    let stdout = ok(&out);
+    assert!(stdout.contains(&format!("broadcast {hash}")), "{stdout}");
+    assert!(stdout.contains(&format!("{hash} on eip155:1 mined")), "{stdout}");
+}
+
+/// An early broadcast a node accepted is not repeated within the hour; one
+/// the node then forgot is sent again once the price allows.
+#[test]
+fn an_early_broadcast_is_repeated_when_the_price_comes_down() {
+    let (url, chain) = market();
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let hash = ok(&env.send(&["--cheapest", "day"]));
+    // Within the hour, at 20 gwei: nothing to do.
+    let mut watch = env
+        .cmd(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(chain.lock().unwrap().sent.len(), 1, "rebroadcast within the hour");
+    // The node's pool filled and it dropped the transaction; then gas falls.
+    {
+        let mut c = chain.lock().unwrap();
+        c.forget_pool();
+        c.next_base_fee = 6 * GWEI;
+    }
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let line = lines.next().unwrap().unwrap();
+    assert!(line.contains(&format!("rebroadcast {hash}")), "{line}");
+    assert!(!line.contains("early"), "{line}");
+    let line = lines.next().unwrap().unwrap();
+    assert!(line.contains(&format!("{hash} on eip155:1 mined")), "{line}");
+    assert!(watch.wait().unwrap().success());
 }

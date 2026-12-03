@@ -183,15 +183,15 @@ fn transaction(
             eth::sign_transaction(p, &w)
         })?;
         drop(w);
-        // Gas may already be that low.
+        // Broadcast now: early, or for real if gas is already that low.
         let (events, _) = queue::tick_dir(state_dir, &rpc)?;
         for e in &events {
             eprintln!("{e}");
         }
-        if events.is_empty() {
+        if !events.iter().any(|e| matches!(e, queue::Event::Broadcast { early: false, .. })) {
             eprintln!(
-                "queued: the dashboard (`opwallet`) or `opwallet queue --watch` broadcasts it \
-                 when gas comes down"
+                "queued: the dashboard (`opwallet`) or `opwallet queue --watch` rebroadcasts it \
+                 hourly, and every 5 minutes once gas comes down"
             );
         }
         println!("{}", item.hash);

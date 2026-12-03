@@ -1,6 +1,7 @@
 //! A JSON-RPC chain stand-in with a fee market: block history with base
-//! fees, a next-block base fee the test moves, and a pool that mines raw
-//! transactions in nonce order, one account at a time.
+//! fees, a next-block base fee the test moves, and a pool that, like a
+//! real node's, keeps transactions it cannot mine yet and mines them in
+//! nonce order once the base fee allows.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -30,8 +31,12 @@ pub struct State {
     pub sent: Vec<String>,
     /// Nonces used per account (the `latest` transaction count).
     pub used: HashMap<Address, u64>,
-    /// Waiting for an earlier nonce: (account, nonce) → hash.
-    pool: BTreeMap<(Address, u64), String>,
+    /// Waiting for an earlier nonce or a lower base fee:
+    /// (account, nonce) → (hash, max fee, tip).
+    pool: BTreeMap<(Address, u64), (String, u128, u128)>,
+    /// Refuse transactions below the base fee instead of keeping them, as
+    /// some nodes do.
+    pub refuse_below_base_fee: bool,
     /// Mined: hash → block.
     pub mined: HashMap<String, u64>,
     pub calls: Vec<String>,
@@ -51,7 +56,10 @@ impl State {
 
     /// Spend `account`'s next nonce on a transaction this test never saw.
     pub fn use_nonce_elsewhere(&mut self, account: Address) {
-        *self.used.entry(account).or_default() += 1;
+        let used = self.used.entry(account).or_default();
+        // A node evicts whatever it held for that nonce.
+        self.pool.remove(&(account, *used));
+        *used += 1;
     }
 
     fn accept(&mut self, raw: &str) -> Result<String, String> {
@@ -68,32 +76,54 @@ impl State {
         }
         .map_err(|e| e.to_string())?;
         let hash = format!("{:#x}", keccak256(&bytes));
-        if self.mined.contains_key(&hash) || self.pool.values().any(|h| *h == hash) {
+        if self.mined.contains_key(&hash) || self.pool.values().any(|p| p.0 == hash) {
             return Err("already known".into());
         }
         let used = *self.used.get(&from).unwrap_or(&0);
         if tx.nonce() < used {
             return Err("nonce too low".into());
         }
-        if tx.max_fee_per_gas() < self.next_base_fee + tx.max_priority_fee_per_gas().unwrap_or(0) {
-            // A real pool keeps it but cannot mine it; this one refuses, so
-            // a test sees a broadcast at the wrong price.
+        let tip = tx.max_priority_fee_per_gas().unwrap_or(0);
+        if self.refuse_below_base_fee && tx.max_fee_per_gas() < self.next_base_fee + tip {
             return Err(format!(
                 "max fee per gas {} below block base fee {}",
                 tx.max_fee_per_gas(),
                 self.next_base_fee
             ));
         }
-        self.sent.push(raw.to_string());
-        self.pool.insert((from, tx.nonce()), hash.clone());
-        // Mine whatever is now in nonce order.
-        loop {
-            let next = *self.used.get(&from).unwrap_or(&0);
-            let Some(h) = self.pool.remove(&(from, next)) else { break };
-            self.mined.insert(h, LATEST + 1);
-            self.used.insert(from, next + 1);
+        if self.pool.contains_key(&(from, tx.nonce())) {
+            return Err("replacement transaction underpriced".into());
         }
+        self.sent.push(raw.to_string());
+        self.pool.insert((from, tx.nonce()), (hash.clone(), tx.max_fee_per_gas(), tip));
+        self.mine();
         Ok(hash)
+    }
+
+    pub fn pool_is_empty(&self) -> bool {
+        self.pool.is_empty()
+    }
+
+    /// Drop everything waiting, as a node with a full pool would.
+    pub fn forget_pool(&mut self) {
+        self.pool.clear();
+    }
+
+    /// Mine, per account in nonce order, what the current base fee allows.
+    pub fn mine(&mut self) {
+        let accounts: Vec<Address> = self.pool.keys().map(|k| k.0).collect();
+        for from in accounts {
+            loop {
+                let next = *self.used.get(&from).unwrap_or(&0);
+                let Some((_, max_fee, tip)) = self.pool.get(&(from, next)) else { break };
+                if *max_fee < self.next_base_fee + tip {
+                    break;
+                }
+                let (h, _, _) = self.pool.remove(&(from, next)).unwrap();
+                self.mined.insert(h, LATEST + 1);
+                self.used.insert(from, next + 1);
+            }
+        }
     }
 }
 
@@ -110,6 +140,8 @@ fn block_arg(v: &Value) -> u64 {
 
 fn answer(state: &Mutex<State>, req: &Value) -> Result<Value, String> {
     let mut s = state.lock().unwrap();
+    // A new block, at whatever base fee the test has set.
+    s.mine();
     let p = &req["params"];
     let method = req["method"].as_str().unwrap();
     s.calls.push(method.to_string());

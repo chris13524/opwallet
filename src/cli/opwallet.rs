@@ -192,7 +192,8 @@ pub enum Commands {
 
         /// Instead of paying for the next few blocks, sign for a low base fee
         /// of the last day or week (its 5th percentile) and put it in the gas queue, which
-        /// broadcasts it once gas comes down that far (see `opwallet queue`).
+        /// broadcasts it at once and keeps rebroadcasting it until it is mined
+        /// (see `opwallet queue`).
         /// Prints the hash it will have. Overrides the fee flags.
         #[arg(long, value_enum, value_name = "WINDOW")]
         cheapest: Option<Wait>,

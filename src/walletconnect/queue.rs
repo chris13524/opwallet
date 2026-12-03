@@ -9,9 +9,11 @@
 //! that does not come back for days; this one recurs about as often. The
 //! transaction is signed once with a max fee one block's worth of base-fee
 //! rise (12.5%) above it plus a low tip, and kept in `queue.json`. [`tick`]
-//! broadcasts it whenever the next block's base fee comes down that far,
-//! and again every few minutes while that lasts in case a node dropped it,
-//! until its nonce is used.
+//! broadcasts it at once, though it cannot be mined yet: a node keeps it
+//! and includes it whenever the base fee comes down that far, even while
+//! no queue is running. Nodes drop such transactions when their pools fill,
+//! so it is rebroadcast hourly while the price is above it, and every few
+//! minutes once the price allows, until its nonce is used.
 //!
 //! Only the signed transaction is stored; no key or seed is needed to
 //! broadcast. A queued transaction holds its account's nonce, so later
@@ -35,6 +37,8 @@ const MAX_HISTORY_CALLS: u64 = 48;
 const HISTORY_CHUNK: u64 = 1024;
 /// Rebroadcast a sent transaction this often while the price allows it.
 pub const REBROADCAST_SECS: u64 = 300;
+/// Rebroadcast interval while the price is still above the transaction's.
+pub const EARLY_REBROADCAST_SECS: u64 = 3600;
 /// Finished entries are listed this long, then forgotten.
 const KEEP_DONE_SECS: u64 = 86_400;
 
@@ -203,9 +207,10 @@ fn low_tip(rpc: &RpcClient, chain: u64) -> Result<u128> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", tag = "state")]
 pub enum State {
-    /// Not broadcast yet: the price has not come down.
+    /// The price has not come down to it yet (it may have been broadcast
+    /// early: `broadcasts`).
     Waiting,
-    /// Broadcast at least once, not mined yet.
+    /// Broadcast at a price it can be mined at, not mined yet.
     Sent,
     Mined {
         block: u64,
@@ -356,20 +361,42 @@ pub fn tx_hash(raw: &[u8]) -> String {
 /// Something [`tick`] did, for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Broadcast { hash: String, chain: u64, base_fee: u128, again: bool },
-    Mined { hash: String, chain: u64, block: u64, success: bool },
-    Replaced { hash: String, chain: u64, nonce: u64 },
-    Failed { hash: String, chain: u64, error: String },
+    /// `early`: the base fee is still above what the transaction pays.
+    Broadcast {
+        hash: String,
+        chain: u64,
+        base_fee: u128,
+        again: bool,
+        early: bool,
+    },
+    Mined {
+        hash: String,
+        chain: u64,
+        block: u64,
+        success: bool,
+    },
+    Replaced {
+        hash: String,
+        chain: u64,
+        nonce: u64,
+    },
+    Failed {
+        hash: String,
+        chain: u64,
+        error: String,
+    },
 }
 
 impl std::fmt::Display for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Event::Broadcast { hash, chain, base_fee, again } => write!(
+            Event::Broadcast { hash, chain, base_fee, again, early } => write!(
                 f,
-                "gas queue: {} {hash} on eip155:{chain} (base fee {} gwei)",
+                "gas queue: {}{} {hash} on eip155:{chain} (base fee {} gwei{})",
                 if *again { "rebroadcast" } else { "broadcast" },
-                gwei(*base_fee)
+                if *early { " early" } else { "" },
+                gwei(*base_fee),
+                if *early { "; nodes hold it until gas comes down" } else { "" }
             ),
             Event::Mined { hash, chain, block, success: true } => {
                 write!(f, "gas queue: {hash} on eip155:{chain} mined in block {block}")
@@ -412,8 +439,8 @@ fn already_known(e: &str) -> bool {
     e.contains("already known") || e.contains("known transaction") || e.contains("already imported")
 }
 
-/// One pass over the queue: settle what was mined, broadcast what is now
-/// affordable, rebroadcast what is due, forget what finished long ago.
+/// One pass over the queue: settle what was mined, broadcast what is new
+/// or now affordable, rebroadcast what is due, forget what finished long ago.
 /// Per chain, one base-fee read; per account, one nonce read.
 pub fn tick(items: &mut Vec<Queued>, rpc: &RpcClient) -> Vec<Event> {
     let now = now();
@@ -469,10 +496,11 @@ pub fn tick(items: &mut Vec<Queued>, rpc: &RpcClient) -> Vec<Event> {
             .clone();
         let Ok(fee) = fee else { continue };
         q.seen_base_fee = Some(fee);
-        if !affordable(q.max_fee, q.priority_fee, fee) {
-            continue;
-        }
-        let due = q.last_broadcast.is_none_or(|t| now >= t + REBROADCAST_SECS);
+        let low = affordable(q.max_fee, q.priority_fee, fee);
+        let every = if low { REBROADCAST_SECS } else { EARLY_REBROADCAST_SECS };
+        let due = q.last_broadcast.is_none_or(|t| now >= t + every)
+            // The price just came down: tell nodes now, in case they dropped it.
+            || (low && q.state == State::Waiting);
         if !due {
             continue;
         }
@@ -490,7 +518,9 @@ pub fn tick(items: &mut Vec<Queued>, rpc: &RpcClient) -> Vec<Event> {
                 continue;
             }
         }
-        q.state = State::Sent;
+        if low {
+            q.state = State::Sent;
+        }
         q.broadcasts += 1;
         q.last_broadcast = Some(now);
         events.push(Event::Broadcast {
@@ -498,6 +528,7 @@ pub fn tick(items: &mut Vec<Queued>, rpc: &RpcClient) -> Vec<Event> {
             chain: q.chain,
             base_fee: fee,
             again,
+            early: !low,
         });
     }
     items.retain(|q| q.done_at.is_none_or(|t| now < t + KEEP_DONE_SECS));
@@ -570,6 +601,7 @@ pub fn spawn_worker(
 /// One line per queued transaction, for listings.
 pub fn describe(q: &Queued) -> String {
     let state = match &q.state {
+        State::Waiting if q.broadcasts > 0 => format!("waiting, sent early ({}x)", q.broadcasts),
         State::Waiting => "waiting".to_string(),
         State::Sent => format!("sent ({}x)", q.broadcasts),
         State::Mined { block, success: true } => format!("mined in block {block}"),

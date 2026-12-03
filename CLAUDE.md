@@ -51,7 +51,9 @@
   legacy and intentionally unsupported.
 - `src/walletconnect/queue.rs`: the gas queue (`send-tx --cheapest`, the
   `d`/`w` answers to a send prompt): fee target from `eth_feeHistory`,
-  `queue.json` under its own lock, `tick` (broadcast/rebroadcast/settle,
+  `queue.json` under its own lock, `tick` (broadcast at once and hourly
+  while above its price — nodes hold it — every 5 minutes once affordable;
+  settle;
   chain calls made without holding the lock) and the dashboard's worker
   thread. Queued nonces feed `prepare_transaction`'s `nonce_floor`.
   `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market

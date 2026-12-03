@@ -165,20 +165,24 @@ last day or week. opwallet reads the chain's base fee over that window
 prompt's log line says so), takes its 5th percentile (a price gas was at or
 below for 5% of the window: about 70 minutes a day, or 8 hours a week), and
 signs once with a max fee 12.5% above it (one block's worth of rise) plus a low tip. The dapp gets
-the transaction's hash right away, but the transaction is only broadcast
-once the next block's base fee comes down that far, and again every five
-minutes while the price allows, in case a node dropped it. It stays in the
-**Gas queue** panel until mined, or until another transaction uses its
-nonce.
+the transaction's hash right away, and the transaction is broadcast at
+once: nodes hold it until the base fee comes down that far, and it can be
+mined then even if opwallet is not running. Nodes drop such transactions
+when their pools fill, so opwallet rebroadcasts it every hour while gas is
+above its price, and every five minutes once gas is low enough. A node that
+refuses it early simply gets it again later. It stays in the **Gas queue**
+panel until mined, or until another transaction uses its nonce.
 
 A short dip below that is ignored, since it may not come back for days.
 Even so, a `w` transaction can wait days. Only the signed transaction
 is stored (`queue.json` in the state directory); broadcasting needs no
 1Password unlock. A queued transaction holds its account's nonce on that
 chain, so later transactions from the account go after it, and the prompt
-says so. The queue only runs while the dashboard (or `opwallet queue
---watch`) is open. `opwallet queue --drop HASH` forgets one; if it was
-already broadcast it may still be mined.
+says so. Rebroadcasting only happens while the dashboard (or `opwallet queue
+--watch`) is open. Because it is broadcast at once, a queued transaction
+cannot be called back: `opwallet queue --drop HASH` only stops opwallet
+from rebroadcasting it, and nodes that hold it may still mine it. To
+cancel, replace its nonce with another transaction paying more.
 
 ### Simulating with Tenderly
 
