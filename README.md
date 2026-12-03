@@ -24,6 +24,10 @@ signature from an interactive dashboard in your terminal.
     account with one key, and add or remove wallets without reconnecting.
   * **Origin verification.** WalletConnect Verify warns about mismatches and
     known scam domains.
+* **Wait for cheap gas.** Approve a transaction with `d` or `w` and it is
+  signed for the cheapest gas of the last day or week, broadcast at once,
+  and kept alive until it is mined: often a fraction of today's fee. See
+  [Waiting for cheap gas](#waiting-for-cheap-gas).
 * **Interactive UI or CLI.** A full-screen dashboard for day-to-day use,
   plus plain commands for creating, listing, verifying and signing
   messages, typed data and transactions, for scripts and agents.
@@ -116,6 +120,10 @@ and must be answered `y` or `n`. Use the arrow keys to scroll long messages.
 
 * `personal_sign` / `eth_sign`: the message text or bytes.
 * `eth_signTypedData(_v4)`: the domain, primary type, message and digest.
+* Each prompt says how long the dapp still waits for an answer. Dapps give
+  up after their request's expiry (five minutes unless they set one): an
+  approval after that is still signed and sent, but the dapp never shows
+  the result, so check the chain instead.
 * `eth_signTransaction` / `eth_sendTransaction`: chain, recipient, value,
   calldata selector, gas, fees, nonce and maximum cost. Missing fields
   (nonce, gas limit, EIP-1559 fees) are filled in from the chain.
@@ -158,6 +166,13 @@ off.
 
 ### Waiting for cheap gas
 
+Gas on Ethereum swings several-fold over a day and more over a week.
+Something that need not land in the next minute (a Safe transaction, a
+claim, a top-up) can wait for a quiet hour and cost a fraction as much,
+without you watching gas charts or coming back to send it.
+
+![A send prompt pricing "now", "today's low" and "this week's low"](docs/send-prompt.png)
+
 The prompt lists what each choice is likely to cost per gas and in
 total, in ETH and, on chains that pay gas in ETH, in dollars (Chainlink's
 ETH/USD feed on Ethereum mainnet, read through the same RPC).
@@ -188,9 +203,16 @@ cannot be called back: `opwallet queue --drop HASH` only stops opwallet
 from rebroadcasting it, and nodes that hold it may still mine it. To
 cancel, replace its nonce with another transaction paying more.
 
-The **Gas queue** panel shows, for each waiting transaction, the base fee
-now and what it would cost to send at it, next to the price it waits for
-and its cost (in dollars on chains that pay gas in ETH). `s` sends one now
+![The Gas queue panel with two waiting transactions and one mined](docs/gas-queue.png)
+
+The **Gas queue** panel lists each transaction with its wallet, nonce and
+recipient (plus the ETH it sends, when it sends any: a contract call such as
+a Safe transaction usually sends none), and for one still waiting, the base
+fee it waits for and what it costs then, in gwei, ETH and dollars on chains
+that pay gas in ETH. The panel's title has today's base fee and what sending
+the picked transaction now would cost. `o` opens the picked transaction on
+the chain's block explorer, which shows it while still pending too; the link
+is also in the activity log and the `c` copy menu. `s` sends one now
 instead (click a row first to pick which): opwallet asks with the new
 cost, signs the same transaction again at today's fees (1Password
 unlocks) and broadcasts it; it replaces the waiting one under a new hash,

@@ -728,7 +728,7 @@ pub fn describe(q: &Queued) -> String {
         q.to,
         super::eth::format_ether(q.value),
         q.wait.label(),
-        q.hash
+        super::explorer::tx_url(q.chain, &q.hash).unwrap_or_else(|| q.hash.clone())
     )
 }
 

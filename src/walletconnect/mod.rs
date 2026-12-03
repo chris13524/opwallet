@@ -10,6 +10,7 @@ pub mod auth;
 pub mod crypto;
 pub mod dapp;
 pub mod eth;
+pub mod explorer;
 pub mod price;
 pub mod queue;
 pub mod relay;
@@ -369,10 +370,6 @@ fn send(
     relay.publish(topic, &envelope, ttl, tag)
 }
 
-/// How long a dapp that sets no `expiryTimestamp` waits for an answer: the
-/// WalletConnect sign client's default request expiry.
-const DAPP_PATIENCE_SECS: u64 = 300;
-
 struct Service<'a> {
     relay: Relay,
     store: SessionStore,
@@ -681,7 +678,7 @@ impl Service<'_> {
             sent.hash,
             queue::gwei(sent.max_fee)
         ));
-        self.ui.copyable(&format!("tx hash on eip155:{}", sent.chain), &sent.hash);
+        eth::tx_links(self.ui, sent.chain, &sent.hash);
         let _ = self.queue_wake.send(());
         Ok(())
     }
@@ -1484,7 +1481,8 @@ impl Service<'_> {
                             rpc: &self.rpc,
                             tenderly: self.tenderly.as_ref(),
                             verify: verify::Deferred::new(&self.verifier, evidence, &s.peer),
-                            expiry: request.get("expiryTimestamp").and_then(Value::as_u64),
+                            expiry: dapp_expiry,
+                            asked: received,
                             queue: Some(eth::QueueAccess { dir: self.store.dir(), wake: &wake }),
                             ui: self.ui,
                         };
@@ -1495,12 +1493,12 @@ impl Service<'_> {
                     Ok(result) => {
                         self.ui.log(&format!("{req_method}: approved"));
                         let waited = received.elapsed().as_secs();
-                        if dapp_expiry.is_none() && waited > DAPP_PATIENCE_SECS {
+                        if dapp_expiry.is_none() && waited > eth::DAPP_PATIENCE_SECS {
                             self.ui.warn(&format!(
                                 "approved {} minutes after {peer_name} asked; dapps usually stop \
                                  waiting after {} minutes, so it may not show the result",
                                 waited / 60,
-                                DAPP_PATIENCE_SECS / 60
+                                eth::DAPP_PATIENCE_SECS / 60
                             ));
                         }
                         self.sessions[si].requests_approved += 1;

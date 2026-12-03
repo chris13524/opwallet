@@ -121,6 +121,9 @@ pub struct RequestContext<'a> {
     /// (`request.expiryTimestamp`). Approving after it would act on a
     /// request whose sender has given up and may already have retried.
     pub expiry: Option<u64>,
+    /// When the request arrived: a dapp that sets no expiry still gives up
+    /// after [`DAPP_PATIENCE_SECS`], and the prompt says how long is left.
+    pub asked: std::time::Instant,
     /// The gas queue, offered for `eth_sendTransaction`. `None` hides it.
     pub queue: Option<QueueAccess<'a>>,
     pub ui: &'a mut dyn Ui,
@@ -131,6 +134,51 @@ pub struct RequestContext<'a> {
 pub struct QueueAccess<'a> {
     pub dir: &'a std::path::Path,
     pub wake: &'a dyn Fn(),
+}
+
+/// How long a dapp that sets no `expiryTimestamp` waits for an answer: the
+/// WalletConnect sign client's default request expiry. Past it the dapp has
+/// dropped the request, so a later answer reaches nobody.
+pub const DAPP_PATIENCE_SECS: u64 = 300;
+
+/// The prompt line saying how long the dapp still waits for an answer.
+fn patience_line(dapp: &str, expiry: Option<u64>, asked: std::time::Instant) -> String {
+    let left = match expiry {
+        Some(e) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            e.saturating_sub(now)
+        }
+        None => DAPP_PATIENCE_SECS.saturating_sub(asked.elapsed().as_secs()),
+    };
+    let minutes = |s: u64| match s.div_ceil(60) {
+        1 => "1 minute".to_string(),
+        m => format!("{m} minutes"),
+    };
+    if left > 0 {
+        format!(
+            "{dapp} waits about {} more for an answer; past that it no longer shows the result.",
+            minutes(left)
+        )
+    } else {
+        format!(
+            "{dapp} asked {} ago and has probably stopped waiting: approving still signs (and \
+             sends), but {dapp} will not show the result.",
+            minutes(asked.elapsed().as_secs())
+        )
+    }
+}
+
+/// Offer a sent (or queued) transaction's hash to copy, and log its block
+/// explorer page, which shows it even before it is mined.
+pub fn tx_links(ui: &mut dyn Ui, chain: u64, hash: &str) {
+    ui.copyable(&format!("tx hash on eip155:{chain}"), hash);
+    if let Some(url) = super::explorer::tx_url(chain, hash) {
+        ui.log(&format!("view it at {url}"));
+        ui.copyable(&format!("explorer link (eip155:{chain})"), &url);
+    }
 }
 
 /// Sign API error code for a request that expired.
@@ -178,7 +226,8 @@ fn ask<T>(
     if expired(ctx.expiry) {
         return Err(expired_error());
     }
-    let (title, body) = ctx.verify.decorate(ctx.ui, &format!("{}: {title}", ctx.dapp), body);
+    let body = format!("{}\n\n{body}", patience_line(ctx.dapp, ctx.expiry, ctx.asked));
+    let (title, body) = ctx.verify.decorate(ctx.ui, &format!("{}: {title}", ctx.dapp), &body);
     let answer = prompt(ctx.ui, &title, &body).map_err(internal)?;
     if approved(&answer) && expired(ctx.expiry) {
         ctx.ui.warn(&format!("{}: the request expired while waiting; not signing", ctx.dapp));
@@ -1002,7 +1051,7 @@ fn transaction(
         .map_err(internal)?;
         drop(wallet);
         ctx.ui.log(&format!("queued transaction {} for low gas: {plan}", item.hash));
-        ctx.ui.copyable(&format!("tx hash on eip155:{chain_id}"), &item.hash);
+        tx_links(ctx.ui, chain_id, &item.hash);
         (q.wake)();
         return Ok(json!(item.hash));
     }
@@ -1018,7 +1067,7 @@ fn transaction(
     .map_err(internal)?;
     ctx.ui.log(&format!("broadcast transaction {hash}"));
     if let Some(h) = hash.as_str() {
-        ctx.ui.copyable(&format!("tx hash on eip155:{}", ctx.chain_id), h);
+        tx_links(ctx.ui, ctx.chain_id, h);
     }
     Ok(hash)
 }
@@ -1044,6 +1093,23 @@ fn send_raw(params: &Value, ctx: &mut RequestContext<'_>) -> Result<Value, RpcEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_say_how_long_the_dapp_still_waits() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let line = patience_line("Dapp", None, now);
+        assert!(line.contains("waits about 5 minutes more"), "{line}");
+        let line = patience_line("Dapp", None, now - Duration::from_secs(250));
+        assert!(line.contains("waits about 1 minute more"), "{line}");
+        let line = patience_line("Dapp", None, now - Duration::from_secs(24 * 60));
+        assert!(line.contains("asked 24 minutes ago and has probably stopped waiting"), "{line}");
+        let unix =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        // The dapp's own expiry wins over the default.
+        let line = patience_line("Dapp", Some(unix + 3600), now - Duration::from_secs(600));
+        assert!(line.contains("waits about 60 minutes more"), "{line}");
+    }
 
     #[test]
     fn unit_formatting() {

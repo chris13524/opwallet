@@ -60,6 +60,10 @@
   transaction at `fees_now` (≥10% over the held one, as nodes require for a
   replacement) via `eth::send_queued_now`; `Queue::replace_sent` keeps the
   item under its new hash. Prices in dollars come from `price.rs`.
+  Block explorer links come from `explorer.rs` (`o` in the panel).
+  README screenshots are rendered from placeholder data by the ignored
+  `readme_screenshots` test in `ui.rs` (`OPWALLET_SCREENSHOTS=<dir>`
+  writes HTML; capture it with a headless browser).
   `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market
   and a nonce-ordered pool) cover it end to end.
 - `src/update.rs` + `build.rs`: startup update check. `build.rs` records

@@ -198,6 +198,9 @@ fn transaction(
                  hourly, and every 5 minutes once gas comes down"
             );
         }
+        if let Some(url) = opwallet::walletconnect::explorer::tx_url(tx.chain, &item.hash) {
+            eprintln!("view it at {url}");
+        }
         println!("{}", item.hash);
         return Ok(());
     }
@@ -208,7 +211,11 @@ fn transaction(
         return Ok(());
     }
     let hash = rpc.call(tx.chain, "eth_sendRawTransaction", json!([raw]))?;
-    println!("{}", hash.as_str().map(str::to_string).unwrap_or_else(|| hash.to_string()));
+    let hash = hash.as_str().map(str::to_string).unwrap_or_else(|| hash.to_string());
+    if let Some(url) = opwallet::walletconnect::explorer::tx_url(tx.chain, &hash) {
+        eprintln!("view it at {url}");
+    }
+    println!("{hash}");
     Ok(())
 }
 
