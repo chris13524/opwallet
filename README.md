@@ -158,6 +158,10 @@ off.
 
 ### Waiting for cheap gas
 
+The prompt lists what each choice is likely to cost per gas and in
+total, in ETH and, on chains that pay gas in ETH, in dollars (Chainlink's
+ETH/USD feed on Ethereum mainnet, read through the same RPC).
+
 An `eth_sendTransaction` prompt also takes `d` and `w`: instead of paying
 for the next few blocks, the transaction waits for the cheapest gas of the
 last day or week. opwallet reads the chain's base fee over that window

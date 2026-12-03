@@ -219,7 +219,19 @@ fn start_chain() -> (u16, Arc<Mutex<Vec<String>>>) {
                     log.lock().unwrap().push(raw);
                     json!(hash.to_string())
                 }
-                other => panic!("unexpected chain call {other}"),
+                // Gas price reads for the prompt: this chain has none, and
+                // the prompt does without them.
+                other => {
+                    let error = json!({ "code": -32601, "message": format!("no {other}") });
+                    let body = json!({ "jsonrpc": "2.0", "id": req["id"], "error": error });
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    continue;
+                }
             };
             let body = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }).to_string();
             let _ = write!(
@@ -483,6 +495,20 @@ fn the_wallet_can_queue_a_send_for_the_cheapest_gas_of_the_day() {
     let _ = wallet.kill();
     let log = String::from_utf8_lossy(&wallet.wait_with_output().unwrap().stdout).into_owned();
     assert!(log.contains("d = send when gas is as low as the last day's low"), "{log}");
+    // The prompt priced each choice: 21000 gas with 20% headroom; base
+    // 6 gwei + 1 gwei tip now; the day's 6 gwei low + its 0.1 gwei tip; ETH
+    // at $3000.
+    assert!(log.contains("gas options (gas limit 25200), likely cost:"), "{log}");
+    let has = |key: &str, gwei: &str, cost: &str| {
+        log.lines().any(|l| {
+            l.trim_start().starts_with(key)
+                && l.contains(&format!("{gwei} gwei"))
+                && l.contains(cost)
+        })
+    };
+    assert!(has("y  now", "7", "0.0001764 ETH ($0.53)"), "{log}");
+    assert!(has("d  today's low", "6.1", "0.00015372 ETH ($0.46)"), "{log}");
+    assert!(has("w  this week's low", "6.1", "($0.46)"), "{log}");
     assert!(log.contains(&format!("queued transaction {hash} for low gas")), "{log}");
     assert!(log.contains(&format!("gas queue: broadcast {hash}")), "{log}");
 }

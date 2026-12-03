@@ -169,6 +169,26 @@ fn answer(state: &Mutex<State>, req: &Value) -> Result<Value, String> {
             let a: Address = p[0].as_str().unwrap().parse().unwrap();
             q(*s.used.get(&a).unwrap_or(&0) as u128)
         }
+        "eth_call" => {
+            // Chainlink's ETH / USD feed: $3000, updated now.
+            assert_eq!(
+                p[0]["to"].as_str().unwrap().to_lowercase(),
+                opwallet::walletconnect::price::ETH_USD_FEED.to_lowercase()
+            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let word = |n: u128| format!("{n:064x}");
+            json!(format!(
+                "0x{}{}{}{}{}",
+                word(1),
+                word(3000 * 100_000_000),
+                word(now as u128),
+                word(now as u128),
+                word(1)
+            ))
+        }
         "eth_estimateGas" => q(21_000),
         "eth_maxPriorityFeePerGas" => q(GWEI),
         "eth_gasPrice" => q(s.next_base_fee + GWEI),

@@ -60,6 +60,17 @@ pub fn format_usd(usd: f64) -> String {
     if usd > 0.0 && usd < 0.01 { "<$0.01".to_string() } else { format!("${usd:.2}") }
 }
 
+/// What `gas` units at `per_gas` wei cost: ETH, and dollars when known.
+pub fn cost(gas: u64, per_gas: u128, usd: Option<f64>) -> String {
+    let eth = gas as f64 * per_gas as f64 / 1e18;
+    let eth_text = format!("{eth:.8}");
+    let eth_text = eth_text.trim_end_matches('0').trim_end_matches('.');
+    match usd {
+        Some(price) => format!("{eth_text} ETH ({})", format_usd(eth * price)),
+        None => format!("{eth_text} ETH"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +91,13 @@ mod tests {
         negative[32] = 0xff;
         assert!(parse_round(&negative, 1000).is_err());
         assert!(parse_round(&[0; 64], 0).is_err());
+    }
+
+    #[test]
+    fn prices_gas() {
+        assert_eq!(cost(21_000, 7_000_000_000, Some(3000.0)), "0.000147 ETH ($0.44)");
+        assert_eq!(cost(21_000, 7_000_000_000, None), "0.000147 ETH");
+        assert_eq!(cost(21_000, 0, None), "0 ETH");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{
+    price,
     queue::{self, Queue, Queued, Wait},
     session::RpcError,
     tenderly::{self, SimulationRequest, TenderlyProject},
@@ -798,6 +799,74 @@ fn sign_prepared(
     with_wallet(ctx, account, |w| sign_transaction(p, w))
 }
 
+/// The prices a send can wait for, read before the prompt so it can show
+/// what each choice costs. Anything that cannot be read is left out.
+pub struct GasOptions {
+    pub day: Option<queue::Target>,
+    pub week: Option<queue::Target>,
+    /// USD per unit of the chain's gas token, when known.
+    pub usd: Option<f64>,
+}
+
+impl GasOptions {
+    /// Read the day's and the week's low and the dollar price, in parallel.
+    pub fn read(rpc: &RpcClient, chain: u64) -> Self {
+        std::thread::scope(|s| {
+            let day = s.spawn(|| queue::target(rpc, chain, Wait::Day).ok());
+            let week = s.spawn(|| queue::target(rpc, chain, Wait::Week).ok());
+            let usd =
+                s.spawn(|| if price::pays_in_eth(chain) { price::eth_usd(rpc).ok() } else { None });
+            GasOptions {
+                day: day.join().ok().flatten(),
+                week: week.join().ok().flatten(),
+                usd: usd.join().ok().flatten(),
+            }
+        })
+    }
+
+    pub fn target(&self, wait: Wait) -> Option<&queue::Target> {
+        match wait {
+            Wait::Day => self.day.as_ref(),
+            Wait::Week => self.week.as_ref(),
+        }
+    }
+
+    /// One line per choice: what it is likely to pay per gas, and in total.
+    pub fn describe(&self, p: &Prepared) -> String {
+        let (gas, tip) = match p {
+            Prepared::Legacy(t) => (t.gas_limit, None),
+            Prepared::Eip1559(t) => (t.gas_limit, Some(t.max_priority_fee_per_gas)),
+        };
+        let current = self.day.as_ref().or(self.week.as_ref()).map(|t| t.current_base_fee);
+        let now = match (tip, current) {
+            (Some(tip), Some(base)) => (base + tip).min(p.max_fee()),
+            _ => p.max_fee(),
+        };
+        let mut out = format!("gas options (gas limit {gas}), likely cost:");
+        let line = |key: char, label: &str, per_gas: u128| {
+            format!(
+                "\n  {key}  {label:<15} {:>9} gwei   {}",
+                queue::gwei(per_gas),
+                price::cost(gas, per_gas, self.usd)
+            )
+        };
+        out.push_str(&line('y', "now", now));
+        for (key, wait, label) in
+            [('d', Wait::Day, "today's low"), ('w', Wait::Week, "this week's low")]
+        {
+            match self.target(wait) {
+                Some(t) => out.push_str(&line(
+                    key,
+                    label,
+                    t.low_base_fee.min(t.current_base_fee) + t.priority_fee,
+                )),
+                None => out.push_str(&format!("\n  {key}  {label:<15} unavailable")),
+            }
+        }
+        out
+    }
+}
+
 fn transaction(
     params: &Value,
     ctx: &mut RequestContext<'_>,
@@ -824,6 +893,19 @@ fn transaction(
     if ahead > 0 {
         body.push_str(&waits_behind(ahead));
     }
+    let options = match queue {
+        Some(_) => Some(
+            run_busy(ctx.ui, "Reading today's and this week's gas prices", || {
+                Ok::<_, anyhow::Error>(GasOptions::read(rpc, chain_id))
+            })
+            .map_err(internal)?,
+        ),
+        None => None,
+    };
+    if let Some(o) = &options {
+        body.push_str("\n\n");
+        body.push_str(&o.describe(&prepared));
+    }
     if let Some(link) = tenderly_link(&prepared, account.address, ctx.tenderly) {
         ctx.ui.copyable(&format!("Tenderly simulation link (eip155:{})", ctx.chain_id), &link);
         body.push_str(&format!("\n\nsimulate this transaction in Tenderly:\n{link}"));
@@ -839,13 +921,18 @@ fn transaction(
         SendChoice::Wait(w) => Some(w),
     };
     if let (Some(wait), Some(q)) = (wait, queue) {
-        let target =
-            run_busy(ctx.ui, &format!("Reading the last {} of gas prices", wait.label()), || {
-                queue::target(rpc, chain_id, wait)
-            })
+        let known = options.as_ref().and_then(|o| o.target(wait)).cloned();
+        let target = match known {
+            Some(t) => t,
+            None => run_busy(
+                ctx.ui,
+                &format!("Reading the last {} of gas prices", wait.label()),
+                || queue::target(rpc, chain_id, wait),
+            )
             .map_err(|e| {
                 internal(e.context("could not work out a low gas price; nothing was signed"))
-            })?;
+            })?,
+        };
         let priced = prepared.with_target(&target);
         let plan = describe_target(&target, wait, &priced);
         let opener = ctx.opener;
