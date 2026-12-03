@@ -55,8 +55,9 @@ signature from an interactive dashboard in your terminal.
 #    https://developer.1password.com/docs/cli/get-started/
 brew install 1password-cli        # macOS; see the docs for other platforms
 
-# 2. Install opwallet
-cargo install --path .
+# 2. Install opwallet (and wcapp) straight from GitHub, no clone needed
+cargo install --locked --git https://github.com/chris13524/opwallet
+#    or, from a checkout: cargo install --locked --path .
 opwallet doctor                   # checks that op is installed and signed in
 
 # 3. Get a free WalletConnect project ID from https://dashboard.walletconnect.com
@@ -69,6 +70,15 @@ opwallet
 In the dapp, choose *WalletConnect* and *copy link*. In the dashboard, press
 `n`, paste the `wc:` URI, pick your wallets, and approve the session. If you
 don't have a wallet yet, press `g` to generate one in 1Password.
+
+## Updates
+
+On startup at a terminal, opwallet and wcapp ask GitHub whether `main` has
+moved past the commit they were built from. If it has, they list the new
+commits and offer to run the install command above, which updates both. Say
+no and they don't ask again until there is a newer version. Set
+`OPWALLET_NO_UPDATE_CHECK=1` (`WCAPP_NO_UPDATE_CHECK=1`) to turn the check
+off. Commands run without a terminal (scripts, agents) never check.
 
 ## The dashboard
 
@@ -86,8 +96,18 @@ show the selected session, and the activity log is at the bottom.
 | `d`                | disconnect the selected session (the dapp is told)                   |
 | `c`                | copy menu: recent transaction hashes, signed transactions, addresses |
 | `m`                | toggle mouse capture (off lets you select text with the terminal)    |
+| `r`                | reconnect to the relay after it dropped the connection (or click the status box) |
 | `↑` `↓`            | scroll the activity log                                              |
 | `q` / `Ctrl-C`     | quit; sessions stay saved and resume next time                       |
+
+When the relay drops the connection (it does this to idle sockets for load
+balancing), the status box at the top turns red and the dashboard stays
+disconnected until you press `r`, rather than reconnecting in a loop while
+nobody is using it. Dapps' requests wait at the relay in the meantime; ones
+older than their five-minute lifetime are lost. Connecting, disconnecting
+and switching wallets reconnect first by themselves. Plain mode
+(`--plain`), with nobody to press a key, reconnects on its own, backing off
+to every five minutes, and never gives up.
 
 ### Approving requests
 
@@ -135,6 +155,29 @@ only informs the prompt; nothing is approved or rejected automatically. The
 lookups send only message hashes to the Verify server, and signing requests
 that are answered without a prompt skip them. Use `--no-verify` to turn it
 off.
+
+### Waiting for cheap gas
+
+An `eth_sendTransaction` prompt also takes `d` and `w`: instead of paying
+for the next few blocks, the transaction waits for the cheapest gas of the
+last day or week. opwallet reads the chain's base fee over that window
+(`eth_feeHistory`; a window too long to read whole is sampled, and the
+prompt's log line says so), takes the lowest, and signs once with a max fee
+12.5% above it (one block's worth of rise) plus a low tip. The dapp gets
+the transaction's hash right away, but the transaction is only broadcast
+once the next block's base fee comes down that far, and again every five
+minutes while the price allows, in case a node dropped it. It stays in the
+**Gas queue** panel until mined, or until another transaction uses its
+nonce.
+
+The lowest price of a week can be a short dip that does not come back for
+days, so a `w` transaction can wait that long. Only the signed transaction
+is stored (`queue.json` in the state directory); broadcasting needs no
+1Password unlock. A queued transaction holds its account's nonce on that
+chain, so later transactions from the account go after it, and the prompt
+says so. The queue only runs while the dashboard (or `opwallet queue
+--watch`) is open. `opwallet queue --drop HASH` forgets one; if it was
+already broadcast it may still be mined.
 
 ### Simulating with Tenderly
 
@@ -213,6 +256,9 @@ opwallet sign    --name "Main wallet" --message 0xdeadbeef   # raw bytes
 opwallet sign-typed-data --name "Main wallet" --data @order.json   # EIP-712 (JSON, @file or -)
 opwallet sign-tx --name "Main wallet" --to 0x... --value 0.1eth    # raw signed tx, not sent
 opwallet send-tx --name "Main wallet" --to 0x... --value 0.1eth --chain 10   # prints the tx hash
+opwallet send-tx --name "Main wallet" --to 0x... --value 0.1eth --cheapest week  # waits for low gas
+opwallet queue                        # transactions waiting for low gas (--json)
+opwallet queue --watch                # broadcast them as gas comes down, until none is left
 opwallet list --json
 
 # WalletConnect

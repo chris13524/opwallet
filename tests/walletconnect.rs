@@ -744,8 +744,45 @@ fn reconnects_after_relay_close_with_the_same_identity() {
         "wallet exited with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status
     );
-    assert!(stderr.contains("load balancing") && stderr.contains("reconnecting (1/5)"), "{stderr}");
+    assert!(stderr.contains("load balancing") && stderr.contains("reconnecting"), "{stderr}");
     assert!(!stderr.contains("reconnect failed"), "{stderr}");
+    let _ = fs::remove_dir_all(&op_dir);
+}
+
+/// The relay drops idle connections for load balancing again and again over
+/// hours. A wallet nobody is using must not count those up to an exit.
+#[cfg(unix)]
+#[test]
+fn keeps_coming_back_after_many_load_balancing_closes() {
+    let (fake_op, op_dir) = fake_op_env("many-closes");
+    create_wallet(&fake_op, &op_dir);
+    let pairing_key = SymKey::from_bytes(*crypto::random_array::<32>().unwrap());
+    let pairing_topic = pairing_key.topic();
+    let uri = format!(
+        "wc:{pairing_topic}@2?relay-protocol=irn&symKey={}",
+        hex::encode(crypto::decrypt_key_bytes_for_test(&pairing_key))
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let child = spawn_connect(&fake_op, &op_dir, port, &uri, b"");
+
+    for round in 0..8 {
+        let (mut peer, _) = accept_recording(&listener);
+        let sub = peer.expect_call("irn_subscribe", json!(format!("sub-{round}")));
+        assert_eq!(sub["topic"], pairing_topic.as_str());
+        peer.ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "Disconnecting for load balancing reasons".into(),
+            }))
+            .unwrap();
+        let _ = peer.ws.flush();
+    }
+    // Still there after all of them.
+    let (mut peer, _) = accept_recording(&listener);
+    peer.expect_call("irn_subscribe", json!("sub-last"));
+    let (_, stderr) = interrupt(child);
+    assert!(!stderr.contains("giving up"), "{stderr}");
     let _ = fs::remove_dir_all(&op_dir);
 }
 

@@ -8,6 +8,8 @@
 //! opwallet's dashboard after a `y`) and the same command through
 //! `opwallet` directly, and require byte-identical output.
 
+mod common;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -447,6 +449,42 @@ fn wcapp_does_what_opwallet_does_through_opwallet() {
     );
     assert!(log.contains("wcapp disconnected the session"), "{log}");
     assert!(ok(&env.wcapp(&["sessions"])).contains("No saved sessions"));
+}
+
+/// The wallet's approval prompt can put a send in the gas queue instead:
+/// wcapp gets the hash it will have, and the wallet's queue worker
+/// broadcasts it once gas is that cheap (here: already).
+#[test]
+fn the_wallet_can_queue_a_send_for_the_cheapest_gas_of_the_day() {
+    use common::chain::{self, GWEI, LATEST};
+    let (url, market) = chain::start(6 * GWEI, vec![(LATEST - 3_000, LATEST - 2_900, 6 * GWEI)]);
+    let mut env = Env::new("gas-queue");
+    env.chain = url.rsplit(':').next().unwrap().parse().unwrap();
+    ok(&env.opwallet(&["create", "--name", "agent"]));
+    let uri = ok(&env.wcapp(&["connect", "--no-wait", "--chain", "1"]));
+    let mut wallet = env.serve(&uri, "y\nd\n");
+    let to = "0x00000000000000000000000000000000000000bb";
+    let hash = ok(&env.wcapp(&["send-tx", "--to", to, "--value", "0.01eth"]));
+
+    let queued: Value = serde_json::from_str(&ok(&env.opwallet(&["queue", "--json"]))).unwrap();
+    assert_eq!(queued[0]["hash"], hash.as_str());
+    assert_eq!(queued[0]["wait"], "day");
+    let tip = GWEI / 10;
+    assert_eq!(queued[0]["max_fee"], (6 * GWEI + 6 * GWEI / 8 + tip).to_string());
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !market.lock().unwrap().mined.contains_key(&hash) {
+        assert!(Instant::now() < deadline, "the wallet never broadcast the queued send");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(market.lock().unwrap().sent.len(), 1);
+    // The wallet logs the worker's report on its next turn round its loop.
+    thread::sleep(Duration::from_secs(3));
+    let _ = wallet.kill();
+    let log = String::from_utf8_lossy(&wallet.wait_with_output().unwrap().stdout).into_owned();
+    assert!(log.contains("d = send at the day's lowest gas"), "{log}");
+    assert!(log.contains(&format!("queued transaction {hash} for low gas")), "{log}");
+    assert!(log.contains(&format!("gas queue: broadcast {hash}")), "{log}");
 }
 
 #[test]

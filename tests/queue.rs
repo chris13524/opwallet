@@ -1,0 +1,267 @@
+//! The gas queue end to end: `send-tx --cheapest` signs for the lowest base
+//! fee of the window and holds the transaction; `queue --watch` broadcasts
+//! it when the chain's base fee comes down, and settles it once mined.
+
+mod common;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+use alloy_consensus::{Transaction, TxEnvelope};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{Address, hex};
+use common::chain::{self, GWEI, LATEST};
+use serde_json::Value;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+const TO: &str = "0x00000000000000000000000000000000000000bb";
+
+struct Env {
+    dir: PathBuf,
+    rpc: String,
+}
+
+impl Env {
+    fn new(chain_url: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("opwallet-queue-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self { dir, rpc: format!("1={chain_url}") }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opwallet"));
+        cmd.args(args)
+            .env("OPWALLET_OP_BIN", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-op/op"))
+            .env("FAKE_OP_DIR", &self.dir)
+            .env("OPWALLET_STATE_DIR", self.dir.join("state"))
+            .env_remove("OPWALLET_VAULT")
+            .env_remove("OPWALLET_NAME")
+            .env_remove("OPWALLET_PROJECT_ID")
+            .env_remove("OPWALLET_WC_PROJECT_ID");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn send(&self, extra: &[&str]) -> Output {
+        let base = ["send-tx", "-n", "w", "--to", TO, "--value", "0.01eth", "--rpc", &self.rpc];
+        self.run(&[&base[..], extra].concat())
+    }
+
+    fn queue(&self) -> Vec<Value> {
+        let out = ok(&self.run(&["queue", "--json"]));
+        serde_json::from_str::<Vec<Value>>(&out).unwrap()
+    }
+
+    fn seed_reads(&self) -> usize {
+        fs::read_to_string(self.dir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("--reveal"))
+            .count()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ok(o: &Output) -> String {
+    assert!(
+        o.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn decode(raw: &str) -> TxEnvelope {
+    TxEnvelope::decode_2718(&mut hex::decode(raw).unwrap().as_slice()).unwrap()
+}
+
+fn gwei_str(v: &Value) -> u128 {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// A day's dip to 6 gwei and, further back, a week's dip to 3 gwei; the
+/// chain costs 20 gwei now.
+fn market() -> (String, std::sync::Arc<std::sync::Mutex<chain::State>>) {
+    chain::start(
+        20 * GWEI,
+        vec![
+            (LATEST - 3_000, LATEST - 2_900, 6 * GWEI),
+            (LATEST - 30_000, LATEST - 29_800, 3 * GWEI),
+        ],
+    )
+}
+
+#[test]
+fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
+    let (url, chain) = market();
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let from: Address = ok(&env.run(&["address", "--name", "w"])).parse().unwrap();
+    let reads_before = env.seed_reads();
+
+    // Cheapest of the day: signed for 6 gwei + one block's rise + tip, held.
+    let out = env.send(&["--cheapest", "day"]);
+    let day_hash = ok(&out);
+    assert!(err(&out).contains("lowest base fee of the last day: 6 gwei"), "{}", err(&out));
+    assert!(err(&out).contains("now 20 gwei"), "{}", err(&out));
+    assert!(err(&out).contains("queued"), "{}", err(&out));
+    assert!(chain.lock().unwrap().sent.is_empty(), "broadcast at 20 gwei");
+    assert_eq!(env.seed_reads(), reads_before + 1, "signed once, up front");
+
+    // Cheapest of the week finds the older, deeper dip, and takes the next nonce.
+    let out = env.send(&["--cheapest", "week"]);
+    let week_hash = ok(&out);
+    assert!(err(&out).contains("lowest base fee of the last week: 3 gwei"), "{}", err(&out));
+    assert!(err(&out).contains("sampled"), "a week is too long to read whole: {}", err(&out));
+
+    let queued = env.queue();
+    assert_eq!(queued.len(), 2);
+    let day = &queued[0];
+    assert_eq!(day["hash"], day_hash.as_str());
+    assert_eq!(day["state"], "waiting");
+    assert_eq!(day["nonce"], 0);
+    assert_eq!(day["wait"], "day");
+    let tip = GWEI / 10;
+    assert_eq!(gwei_str(&day["max_fee"]), 6 * GWEI + 6 * GWEI / 8 + tip);
+    assert_eq!(gwei_str(&day["priority_fee"]), tip);
+    let tx = decode(day["raw"].as_str().unwrap());
+    assert_eq!(tx.max_fee_per_gas(), 6 * GWEI + 6 * GWEI / 8 + tip);
+    assert_eq!(tx.nonce(), 0);
+    assert_eq!(
+        format!(
+            "{:#x}",
+            alloy_primitives::keccak256(hex::decode(day["raw"].as_str().unwrap()).unwrap())
+        ),
+        day_hash
+    );
+    assert_eq!(queued[1]["nonce"], 1);
+    assert_eq!(gwei_str(&queued[1]["max_fee"]), 3 * GWEI + 3 * GWEI / 8 + tip);
+    let listing = ok(&env.run(&["queue"]));
+    assert!(listing.contains("waiting") && listing.contains("cheapest of the week"), "{listing}");
+
+    // A normal send now goes after them, and says so.
+    let out = env.send(&[]);
+    ok(&out);
+    assert!(err(&out).contains("goes after 2 transaction(s)"), "{}", err(&out));
+    assert_eq!(decode(chain.lock().unwrap().sent.last().unwrap()).nonce(), 2);
+
+    // Watch the queue while the price falls: 6.5 gwei sends the day's
+    // transaction only; 3 gwei sends the week's, and everything is mined.
+    chain.lock().unwrap().next_base_fee = 6_500_000_000;
+    let mut watch = env
+        .cmd(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    assert!(first.contains(&format!("broadcast {day_hash}")), "{first}");
+    assert!(first.contains("base fee 6.5 gwei"), "{first}");
+    let next = lines.next().unwrap().unwrap();
+    assert!(next.contains(&format!("{day_hash} on eip155:1 mined")), "{next}");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!chain.lock().unwrap().mined.contains_key(&week_hash), "week sent at 6.5 gwei");
+    chain.lock().unwrap().next_base_fee = 3 * GWEI;
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(rest.iter().any(|l| l.contains(&format!("broadcast {week_hash}"))), "{rest:?}");
+    assert!(rest.iter().any(|l| l.contains(&format!("{week_hash} on eip155:1 mined"))), "{rest:?}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = watch.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "watch never finished");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut watch.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(stderr.contains("nothing left waiting"), "{stderr}");
+
+    // All three mined, in nonce order; the queue keeps the finished ones for a while.
+    let state = chain.lock().unwrap();
+    assert_eq!(state.used[&from], 3);
+    assert_eq!(state.sent.len(), 3, "each sent once: {:?}", state.sent);
+    drop(state);
+    let queued = env.queue();
+    assert!(queued.iter().all(|q| q["state"] == "mined"), "{queued:?}");
+    assert_eq!(env.seed_reads(), reads_before + 3, "broadcasting read no seed");
+}
+
+#[test]
+fn a_queued_transaction_whose_nonce_is_used_elsewhere_is_settled_as_replaced() {
+    let (url, chain) = market();
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let from: Address = ok(&env.run(&["address", "--name", "w"])).parse().unwrap();
+    let hash = ok(&env.send(&["--cheapest", "day"]));
+    chain.lock().unwrap().use_nonce_elsewhere(from);
+    let out = env.run(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc]);
+    let stdout = ok(&out);
+    assert!(stdout.contains(&format!("{hash} on eip155:1 will never be mined")), "{stdout}");
+    assert_eq!(env.queue()[0]["state"], "replaced");
+    assert!(chain.lock().unwrap().sent.is_empty());
+}
+
+#[test]
+fn queued_transactions_can_be_dropped_and_gas_already_low_sends_at_once() {
+    let (url, chain) = market();
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let hash = ok(&env.send(&["--cheapest", "week"]));
+    let out = env.run(&["queue", "--drop", &hash[..10]]);
+    ok(&out);
+    assert!(err(&out).contains(&format!("dropped {hash}")), "{}", err(&out));
+    assert!(env.queue().is_empty());
+    assert_eq!(ok(&env.run(&["queue"])), "The gas queue is empty.");
+    let out = env.run(&["queue", "--drop", "0xdead"]);
+    assert!(!out.status.success() && err(&out).contains("no queued transaction"));
+
+    // Gas at the week's low already: queued and broadcast in the same command,
+    // reusing the dropped transaction's nonce.
+    chain.lock().unwrap().next_base_fee = 2 * GWEI;
+    let out = env.send(&["--cheapest", "week"]);
+    let hash = ok(&out);
+    assert!(err(&out).contains(&format!("broadcast {hash}")), "{}", err(&out));
+    assert!(!err(&out).contains("queue --watch"), "{}", err(&out));
+    let state = chain.lock().unwrap();
+    assert_eq!(state.sent.len(), 1);
+    assert_eq!(decode(&state.sent[0]).nonce(), 0);
+}
+
+#[test]
+fn a_chain_without_a_base_fee_refuses_before_signing() {
+    let (url, chain) = chain::start(0, vec![(0, LATEST, 0)]);
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let reads = env.seed_reads();
+    let out = env.send(&["--cheapest", "day"]);
+    assert!(!out.status.success());
+    assert!(err(&out).contains("no EIP-1559 base fee"), "{}", err(&out));
+    assert_eq!(env.seed_reads(), reads);
+    assert!(env.queue().is_empty());
+    assert!(chain.lock().unwrap().sent.is_empty());
+}

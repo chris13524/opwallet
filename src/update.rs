@@ -1,0 +1,196 @@
+//! Startup check for a newer build on the repository's `main`.
+//!
+//! The build records its commit (`build.rs`); the check asks GitHub how far
+//! `main` has moved past it and offers the `cargo install` command that
+//! updates both programs, with the new commits as the changelog. It runs
+//! only where someone can answer (a terminal), asks once per new version,
+//! and never stops the program it runs in when anything about it fails.
+
+use std::{
+    io::{BufRead, IsTerminal, Write},
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+pub const REPOSITORY: &str = "https://github.com/chris13524/opwallet";
+const API: &str = "https://api.github.com/repos/chris13524/opwallet";
+/// Commit this build came from, when built from a git checkout.
+pub const BUILT_COMMIT: Option<&str> = option_env!("OPWALLET_GIT_COMMIT");
+/// Changelog lines shown before "and N more".
+const CHANGELOG_LINES: usize = 20;
+const DECLINED_FILE: &str = "update-declined";
+
+/// The command that installs the latest `main`, both programs.
+pub fn install_command() -> String {
+    format!("cargo install --locked --git {REPOSITORY}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Update {
+    /// The commit `main` is at.
+    pub latest: String,
+    /// Commits since this build, oldest first: (short hash, subject).
+    pub commits: Vec<(String, String)>,
+    pub total: usize,
+}
+
+/// Read GitHub's compare answer for `built...main`. `None` unless `main`
+/// is strictly ahead: a build of an unpushed or newer commit is not behind.
+pub fn parse_compare(v: &Value) -> Option<Update> {
+    if v["status"] != "ahead" {
+        return None;
+    }
+    let total = v["ahead_by"].as_u64()? as usize;
+    let commits: Vec<(String, String)> = v["commits"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| {
+            let sha = c["sha"].as_str()?;
+            let subject = c["commit"]["message"].as_str()?.lines().next()?.trim().to_string();
+            Some((sha.chars().take(7).collect(), subject))
+        })
+        .collect();
+    let latest = v["commits"].as_array()?.last()?["sha"].as_str()?.to_string();
+    (total > 0).then_some(Update { latest, commits, total })
+}
+
+/// Ask `api` (GitHub's repository API) what `main` has past `built`.
+pub fn check(api: &str, built: &str) -> Result<Option<Update>> {
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(4))).build().into();
+    let url = format!("{}/compare/{built}...main", api.trim_end_matches('/'));
+    let mut response = match agent
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "opwallet-update-check")
+        .call()
+    {
+        Ok(r) => r,
+        // A commit GitHub has never seen: a local build. Nothing to say.
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(e).context("could not reach GitHub"),
+    };
+    let v: Value = response.body_mut().read_json().context("GitHub answered with invalid JSON")?;
+    Ok(parse_compare(&v))
+}
+
+/// What the prompt shows: the changelog and the command.
+pub fn describe(program: &str, update: &Update) -> String {
+    let mut out = format!(
+        "A newer {program} is available ({} new commit{} on main):\n",
+        update.total,
+        if update.total == 1 { "" } else { "s" }
+    );
+    // Newest first, like a changelog.
+    for (sha, subject) in update.commits.iter().rev().take(CHANGELOG_LINES) {
+        out.push_str(&format!("  {sha} {subject}\n"));
+    }
+    let shown = update.commits.len().min(CHANGELOG_LINES);
+    if update.total > shown {
+        out.push_str(&format!("  ... and {} more\n", update.total - shown));
+    }
+    out.push_str(&format!("Update with:\n  {}\n", install_command()));
+    out
+}
+
+/// Run the startup check for `program` and offer the update. Environment
+/// (`{prefix}_`): `NO_UPDATE_CHECK` turns it off; `UPDATE_URL` points it at
+/// another API (tests), which also runs it without a terminal.
+pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
+    let set = |name: &str| std::env::var_os(format!("{prefix}_{name}")).filter(|v| !v.is_empty());
+    if set("NO_UPDATE_CHECK").is_some() {
+        return;
+    }
+    let api = set("UPDATE_URL").map(|v| v.to_string_lossy().into_owned());
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if api.is_none() && !interactive {
+        return;
+    }
+    let Some(built) = BUILT_COMMIT else { return };
+    let update = match check(api.as_deref().unwrap_or(API), built) {
+        Ok(Some(u)) => u,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("note: update check skipped: {e:#}");
+            return;
+        }
+    };
+    let declined = state_dir.join(DECLINED_FILE);
+    if std::fs::read_to_string(&declined).is_ok_and(|s| s.trim() == update.latest) {
+        return;
+    }
+    eprint!("{}Run it now? [y/N] ", describe(program, &update));
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        eprintln!("Not asking again until there is a newer version.\n");
+        if std::fs::create_dir_all(state_dir).is_ok() {
+            let _ = std::fs::write(&declined, &update.latest);
+        }
+        return;
+    }
+    match install() {
+        Ok(()) => {
+            eprintln!("Updated. Run {program} again to use the new version.");
+            std::process::exit(0);
+        }
+        Err(e) => eprintln!("update failed: {e:#}; continuing with this version\n"),
+    }
+}
+
+fn install() -> Result<()> {
+    let status = std::process::Command::new("cargo")
+        .args(["install", "--locked", "--git", REPOSITORY])
+        .status()
+        .context("could not run cargo")?;
+    if !status.success() {
+        bail!("cargo install exited with {status}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn commit(sha: &str, message: &str) -> Value {
+        json!({ "sha": sha, "commit": { "message": message } })
+    }
+
+    #[test]
+    fn only_a_main_strictly_ahead_is_an_update() {
+        let commits = json!([
+            commit(&"a".repeat(40), "Older change\n\nBody text"),
+            commit(&"b".repeat(40), "Newest change"),
+        ]);
+        let ahead = json!({ "status": "ahead", "ahead_by": 2, "commits": commits });
+        let u = parse_compare(&ahead).unwrap();
+        assert_eq!(u.latest, "b".repeat(40));
+        assert_eq!(u.commits[0], ("aaaaaaa".into(), "Older change".into()));
+        for status in ["identical", "behind", "diverged"] {
+            let v = json!({ "status": status, "ahead_by": 2, "commits": commits });
+            assert_eq!(parse_compare(&v), None, "{status}");
+        }
+        assert_eq!(parse_compare(&json!({ "message": "Not Found" })), None);
+    }
+
+    #[test]
+    fn changelog_is_newest_first_and_capped() {
+        let commits: Vec<(String, String)> =
+            (0..25).map(|i| (format!("{i:07}"), format!("change {i}"))).collect();
+        let u = Update { latest: "x".into(), commits, total: 30 };
+        let text = describe("opwallet", &u);
+        assert!(text.starts_with("A newer opwallet is available (30 new commits on main)"));
+        let first = text.find("change 24").unwrap();
+        assert!(first < text.find("change 23").unwrap());
+        assert!(!text.contains("change 4\n"), "capped at {CHANGELOG_LINES}: {text}");
+        assert!(text.contains("... and 10 more"));
+        assert!(text.contains(&install_command()));
+        assert!(install_command().contains("--git https://github.com/"));
+    }
+}

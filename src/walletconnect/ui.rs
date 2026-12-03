@@ -16,6 +16,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+
+use super::queue::{self, Queued, State, Wait};
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -45,6 +47,30 @@ pub enum UiAction {
     EditWallets,
     /// Generate a new wallet and store it in 1Password.
     NewWallet,
+    /// Restore a lost relay connection.
+    Reconnect,
+}
+
+/// The answer to a transaction send prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendChoice {
+    Reject,
+    Now,
+    /// Sign it for the lowest price of the last day/week and queue it.
+    Wait(Wait),
+}
+
+/// Keys the send prompt takes besides yes and no.
+const SEND_KEYS: [(char, &str); 2] =
+    [('d', "send at the day's lowest gas"), ('w', "send at the week's lowest gas")];
+
+fn send_choice(key: Option<char>) -> SendChoice {
+    match key {
+        Some('y') => SendChoice::Now,
+        Some('d') => SendChoice::Wait(Wait::Day),
+        Some('w') => SendChoice::Wait(Wait::Week),
+        _ => SendChoice::Reject,
+    }
 }
 
 /// What the dashboard shows about one session, or about a pairing still
@@ -85,6 +111,10 @@ pub trait Ui {
     fn sessions(&mut self, sessions: Vec<SessionView>, selected: Option<usize>);
     /// Show `body` under `title` and ask for approval.
     fn confirm(&mut self, title: &str, body: &str) -> Result<bool>;
+    /// [`Ui::confirm`] for a transaction to send: now, or once gas is low.
+    fn confirm_send(&mut self, title: &str, body: &str) -> Result<SendChoice> {
+        Ok(if self.confirm(title, body)? { SendChoice::Now } else { SendChoice::Reject })
+    }
     /// Give the UI a chance to redraw and read keys.
     fn poll(&mut self) -> Result<UiAction>;
     /// Ask for a line of text; `None` when cancelled.
@@ -101,6 +131,15 @@ pub trait Ui {
     fn busy(&mut self, message: &str, elapsed: Duration);
     /// Remember a value the user may want to copy (transaction hash, ...).
     fn copyable(&mut self, label: &str, value: &str);
+    /// The gas queue as it now stands.
+    fn queue(&mut self, _items: &[Queued]) {}
+    /// The relay connection was lost (`Some(reason)`) or restored (`None`).
+    fn relay_down(&mut self, _reason: Option<&str>) {}
+    /// Whether the user can ask for a reconnect ([`UiAction::Reconnect`]);
+    /// otherwise the service reconnects by itself.
+    fn reconnects_on_demand(&self) -> bool {
+        false
+    }
 }
 
 /// Run `work` on a worker thread while the UI keeps drawing a progress
@@ -205,6 +244,21 @@ impl Ui for PlainUi {
             .is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "y" | "yes")))
     }
 
+    fn confirm_send(&mut self, title: &str, body: &str) -> Result<SendChoice> {
+        println!("\n  {title}\n{}\n", indent(body));
+        let extra: Vec<String> =
+            SEND_KEYS.iter().map(|(k, what)| format!("{k} = {what}")).collect();
+        print!("Approve? [y = send now, {}, N = reject] ", extra.join(", "));
+        std::io::stdout().flush()?;
+        let answer = self.read_line()?.unwrap_or_default().to_ascii_lowercase();
+        Ok(send_choice(match answer.as_str() {
+            "y" | "yes" => Some('y'),
+            "d" | "day" => Some('d'),
+            "w" | "week" => Some('w'),
+            _ => None,
+        }))
+    }
+
     fn poll(&mut self) -> Result<UiAction> {
         Ok(if self.stop.load(Ordering::SeqCst) { UiAction::Quit } else { UiAction::Idle })
     }
@@ -278,6 +332,10 @@ pub struct Dashboard {
     /// Recent values offered by the copy menu, newest first: (label, value).
     pub copyables: Vec<(String, String)>,
     pub mouse: bool,
+    /// Why the relay connection is down, while it is.
+    pub relay_down: Option<String>,
+    /// The gas queue.
+    pub queue: Vec<Queued>,
     wallet_offset: usize,
     status: String,
     log: VecDeque<(Level, String, String)>,
@@ -374,6 +432,20 @@ impl Dashboard {
     /// Header, sessions, wallets, session details and log areas for a
     /// terminal of `area`.
     fn layout(&self, area: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
+        let (layout, _) = self.layout_with_queue(area);
+        layout
+    }
+
+    /// Rows the gas queue panel takes: none while it is empty.
+    fn queue_rows(&self, area: Rect) -> u16 {
+        if self.queue.is_empty() {
+            return 0;
+        }
+        (self.queue.len() as u16 + 2).min((area.height / 5).max(3))
+    }
+
+    /// [`Dashboard::layout`] plus the gas queue panel under the sessions.
+    fn layout_with_queue(&self, area: Rect) -> ((Rect, Rect, Rect, Rect, Rect), Rect) {
         let (rows_per_wallet, panel_width) = self.geometry(area.width);
         // Both lists grow with their contents: sessions up to 25% of the
         // screen, wallets up to 45% (and at least the session details).
@@ -386,6 +458,7 @@ impl Dashboard {
             .constraints([
                 Constraint::Length(3),
                 Constraint::Length(sessions_wanted.min(sessions_cap)),
+                Constraint::Length(self.queue_rows(area)),
                 Constraint::Length(wanted.min(cap)),
                 Constraint::Min(5),
             ])
@@ -393,8 +466,8 @@ impl Dashboard {
         let panels = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(panel_width), Constraint::Min(20)])
-            .split(rows[2]);
-        (rows[0], rows[1], panels[0], panels[1], rows[3])
+            .split(rows[3]);
+        ((rows[0], rows[1], panels[0], panels[1], rows[4]), rows[2])
     }
 
     /// Visible wallet rows for a wallets panel of this size.
@@ -436,6 +509,12 @@ impl Dashboard {
         (idx < self.wallets.len()).then_some(idx)
     }
 
+    /// Whether a click lands on the relay status box.
+    pub fn header_at(&self, area: Rect, column: u16, row: u16) -> bool {
+        let (header, _, _, _, _) = self.layout(area);
+        header.contains(ratatui::layout::Position::new(column, row))
+    }
+
     /// Session index under a mouse click, if any.
     pub fn session_at(&self, area: Rect, column: u16, row: u16) -> Option<usize> {
         let (_, panel, _, _, _) = self.layout(area);
@@ -450,14 +529,39 @@ impl Dashboard {
     /// Draw the dashboard (and no modal) into `frame`.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
-        let (header_area, sessions_area, wallets_area, session_area, log_area) = self.layout(area);
+        let ((header_area, sessions_area, wallets_area, session_area, log_area), queue_area) =
+            self.layout_with_queue(area);
+        if !self.queue.is_empty() {
+            self.render_queue(frame, queue_area);
+        }
 
-        let header = Paragraph::new(Line::from(vec![
-            Span::styled(" opwallet ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw("WalletConnect · "),
-            Span::styled(self.status.clone(), Style::default().fg(Color::Cyan)),
-        ]))
-        .block(Block::default().borders(Borders::ALL).title(format!(" relay {} ", self.relay)));
+        let header = match &self.relay_down {
+            None => Paragraph::new(Line::from(vec![
+                Span::styled(" opwallet ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw("WalletConnect · "),
+                Span::styled(self.status.clone(), Style::default().fg(Color::Cyan)),
+            ]))
+            .block(Block::default().borders(Borders::ALL).title(format!(" relay {} ", self.relay))),
+            Some(reason) => {
+                let red = Style::default().fg(Color::Red);
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" disconnected ", red.bold().reversed()),
+                    Span::raw(" "),
+                    Span::styled(reason.clone(), red),
+                    Span::raw(" · dapps can't reach this wallet until it reconnects"),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(red)
+                        .title(format!(" relay {} ", self.relay))
+                        .title_bottom(
+                            Line::from(Span::styled(" r or click here to reconnect ", red.bold()))
+                                .right_aligned(),
+                        ),
+                )
+            }
+        };
         frame.render_widget(header, header_area);
 
         self.render_sessions(frame, sessions_area);
@@ -546,6 +650,71 @@ impl Dashboard {
             ),
         );
         frame.render_widget(log, log_area);
+    }
+
+    fn render_queue(&self, frame: &mut Frame, area: Rect) {
+        let visible = area.height.saturating_sub(2) as usize;
+        // Unfinished first, newest first within each.
+        let mut rows: Vec<&Queued> = self.queue.iter().collect();
+        rows.sort_by_key(|q| (q.done(), std::cmp::Reverse(q.created)));
+        let items: Vec<ListItem> = rows
+            .iter()
+            .take(visible)
+            .map(|q| {
+                let (mark, state, style) = match &q.state {
+                    State::Waiting => {
+                        ("⏳", "waiting".to_string(), Style::default().fg(Color::Cyan))
+                    }
+                    State::Sent => {
+                        ("↗", format!("sent {}x", q.broadcasts), Style::default().fg(Color::Yellow))
+                    }
+                    State::Mined { block, success: true } => {
+                        ("✓", format!("mined #{block}"), Style::default().fg(Color::Green))
+                    }
+                    State::Mined { block, success: false } => {
+                        ("✗", format!("reverted #{block}"), Style::default().fg(Color::Red))
+                    }
+                    State::Replaced => {
+                        ("✗", "replaced".to_string(), Style::default().fg(Color::Red))
+                    }
+                };
+                let price = match q.seen_base_fee {
+                    Some(f) if !q.done() => format!(
+                        "gas {} → sends at ≤ {} gwei",
+                        queue::gwei(f),
+                        queue::gwei(q.max_fee.saturating_sub(q.priority_fee))
+                    ),
+                    _ if !q.done() => format!(
+                        "sends at ≤ {} gwei",
+                        queue::gwei(q.max_fee.saturating_sub(q.priority_fee))
+                    ),
+                    _ => String::new(),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{mark} {state:<14}"), style),
+                    Span::raw(format!(
+                        " eip155:{} {} #{} → {} {} ETH  ",
+                        q.chain,
+                        q.wallet,
+                        q.nonce,
+                        q.to,
+                        super::eth::format_ether(q.value)
+                    )),
+                    Span::raw(price).dim(),
+                    Span::raw(format!("  {}", &q.hash[..q.hash.len().min(12)])).dim(),
+                ]))
+            })
+            .collect();
+        let waiting = self.queue.iter().filter(|q| !q.done()).count();
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" Gas queue ({waiting} waiting) "))
+                .title_bottom(
+                    Line::from(" opwallet queue --drop HASH removes one ").right_aligned(),
+                ),
+        );
+        frame.render_widget(list, area);
     }
 
     fn render_sessions(&self, frame: &mut Frame, area: Rect) {
@@ -964,6 +1133,22 @@ impl Ui for Tui {
         self.dashboard.remember(label, value);
     }
 
+    fn relay_down(&mut self, reason: Option<&str>) {
+        self.dashboard.relay_down = reason.map(str::to_string);
+        let _ = self.draw();
+    }
+
+    fn queue(&mut self, items: &[Queued]) {
+        if self.dashboard.queue != items {
+            self.dashboard.queue = items.to_vec();
+            let _ = self.draw();
+        }
+    }
+
+    fn reconnects_on_demand(&self) -> bool {
+        true
+    }
+
     fn busy(&mut self, message: &str, elapsed: Duration) {
         let dashboard = &self.dashboard;
         let _ = self.terminal.draw(|f| {
@@ -1003,9 +1188,15 @@ impl Ui for Tui {
     }
 
     fn confirm(&mut self, title: &str, body: &str) -> Result<bool> {
-        let out = self.confirm_inner(title, body);
+        let out = self.ask_inner(title, body, &[]);
         let _ = self.draw();
-        out
+        Ok(out? == Some('y'))
+    }
+
+    fn confirm_send(&mut self, title: &str, body: &str) -> Result<SendChoice> {
+        let out = self.ask_inner(title, body, &SEND_KEYS);
+        let _ = self.draw();
+        Ok(send_choice(out?))
     }
 
     fn input(&mut self, prompt: &str) -> Result<Option<String>> {
@@ -1064,6 +1255,7 @@ impl Ui for Tui {
                     KeyCode::Char('d') => action = UiAction::Disconnect,
                     KeyCode::Char('e') => action = UiAction::EditWallets,
                     KeyCode::Char('g') => action = UiAction::NewWallet,
+                    KeyCode::Char('r') => action = UiAction::Reconnect,
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Right | KeyCode::Left => {
                         let n = self.dashboard.sessions.len();
                         if n > 0 {
@@ -1084,7 +1276,11 @@ impl Ui for Tui {
                 Event::Mouse(m) => match m.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         let area = self.terminal.get_frame().area();
-                        if let Some(idx) = self.dashboard.wallet_at(area, m.column, m.row) {
+                        if self.dashboard.relay_down.is_some()
+                            && self.dashboard.header_at(area, m.column, m.row)
+                        {
+                            action = UiAction::Reconnect;
+                        } else if let Some(idx) = self.dashboard.wallet_at(area, m.column, m.row) {
                             action = UiAction::SwitchAccount(idx);
                         } else if let Some(idx) = self.dashboard.session_at(area, m.column, m.row) {
                             action = UiAction::SelectSession(idx);
@@ -1125,14 +1321,29 @@ impl Tui {
         }
     }
 
-    fn confirm_inner(&mut self, title: &str, body: &str) -> Result<bool> {
+    /// Approval modal: `Some('y')` approved, `Some(key)` for one of
+    /// `extra`'s keys, `None` rejected.
+    fn ask_inner(
+        &mut self,
+        title: &str,
+        body: &str,
+        extra: &[(char, &str)],
+    ) -> Result<Option<char>> {
         let link = find_link(body).map(str::to_string);
-        let shown = if link.is_some() { body_for_dashboard(body) } else { body.to_string() };
+        let mut shown = if link.is_some() { body_for_dashboard(body) } else { body.to_string() };
+        if !extra.is_empty() {
+            shown.push_str("\n\n  y  send now");
+            for (k, what) in extra {
+                shown.push_str(&format!("\n  {k}  {what}"));
+            }
+        }
+        let keys: String = extra.iter().map(|(k, _)| format!(" · {k}")).collect();
         let footer = if link.is_some() {
-            "y approve · n / Esc reject · o open link · c copy · ↑↓ PgUp PgDn scroll"
+            format!("y approve{keys} · n / Esc reject · o open link · c copy · ↑↓ PgUp PgDn scroll")
         } else {
-            "y approve · n / Esc reject · c copy · ↑↓ PgUp PgDn scroll"
+            format!("y approve{keys} · n / Esc reject · c copy · ↑↓ PgUp PgDn scroll")
         };
+        let footer = footer.as_str();
         let mut scroll: u16 = 0;
         loop {
             let dashboard = &self.dashboard;
@@ -1165,11 +1376,14 @@ impl Tui {
                             self.open_link(&url);
                         }
                     }
-                    KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(true),
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return Ok(false),
+                    KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(Some('y')),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return Ok(None),
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         self.quit = true;
-                        return Ok(false);
+                        return Ok(None);
+                    }
+                    KeyCode::Char(c) if extra.iter().any(|(k, _)| *k == c) => {
+                        return Ok(Some(c));
                     }
                     KeyCode::Char('c') => self.copy_menu()?,
                     KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
@@ -1219,72 +1433,122 @@ impl Tui {
         items: &[String],
         preselected: &[usize],
     ) -> Result<Vec<usize>> {
+        let mut picker = Picker::new(items, preselected);
+        loop {
+            let visible = picker.visible();
+            let mut body = format!("filter: {}▏\n\n", picker.filter);
+            for (row, &i) in visible.iter().enumerate() {
+                let mark = if picker.selected[i] { "[x]" } else { "[ ]" };
+                let pointer = if row == picker.cursor { ">" } else { " " };
+                body.push_str(&format!("{pointer} {mark} {}\n", items[i]));
+            }
+            let chosen = picker.selected.iter().filter(|s| **s).count();
+            let footer = if picker.filter.is_empty() {
+                format!(
+                    "{chosen} selected · Space / Tab toggle · a all shown · type to filter · Enter confirm · Esc cancel"
+                )
+            } else {
+                format!("{chosen} selected · Tab toggle · Enter confirm · Esc cancel")
+            };
+            self.draw_modal(title, &body, &footer, picker.cursor.saturating_sub(10) as u16)?;
+            let Some(e) = self.next_key(Duration::from_millis(250))? else { continue };
+            let Event::Key(k) = e else { continue };
+            match picker.key(k) {
+                PickerOutcome::Open => {}
+                PickerOutcome::Done(out) => return Ok(out),
+                PickerOutcome::Quit => {
+                    self.quit = true;
+                    return Ok(Vec::new());
+                }
+            }
+        }
+    }
+}
+
+/// State of the tick-any-number list behind [`Ui::select_many`], apart from
+/// the terminal so its keys can be tested.
+struct Picker<'a> {
+    items: &'a [String],
+    selected: Vec<bool>,
+    cursor: usize,
+    filter: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickerOutcome {
+    Open,
+    /// Confirmed (the ticked indices) or cancelled (empty).
+    Done(Vec<usize>),
+    Quit,
+}
+
+impl<'a> Picker<'a> {
+    fn new(items: &'a [String], preselected: &[usize]) -> Self {
         let mut selected = vec![false; items.len()];
         for &i in preselected {
             if let Some(s) = selected.get_mut(i) {
                 *s = true;
             }
         }
-        let mut cursor = 0usize;
-        let mut filter = String::new();
-        loop {
-            let visible: Vec<usize> = items
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| {
-                    filter.is_empty() || it.to_lowercase().contains(&filter.to_lowercase())
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if cursor >= visible.len() {
-                cursor = visible.len().saturating_sub(1);
-            }
-            let mut body = format!("filter: {filter}▏\n\n");
-            for (row, &i) in visible.iter().enumerate() {
-                let mark = if selected[i] { "[x]" } else { "[ ]" };
-                let pointer = if row == cursor { ">" } else { " " };
-                body.push_str(&format!("{pointer} {mark} {}\n", items[i]));
-            }
-            let chosen = selected.iter().filter(|s| **s).count();
-            let footer = format!(
-                "{chosen} selected · Space toggle · a all shown · type to filter · Enter confirm · Esc cancel"
-            );
-            self.draw_modal(title, &body, &footer, cursor.saturating_sub(10) as u16)?;
-            let Some(e) = self.next_key(Duration::from_millis(250))? else { continue };
-            let Event::Key(k) = e else { continue };
-            match k.code {
-                KeyCode::Enter => {
-                    let out: Vec<usize> =
-                        selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i).collect();
-                    if !out.is_empty() {
-                        return Ok(out);
-                    }
-                }
-                KeyCode::Esc => return Ok(Vec::new()),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.quit = true;
-                    return Ok(Vec::new());
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(&i) = visible.get(cursor) {
-                        selected[i] = !selected[i];
-                    }
-                }
-                KeyCode::Char('a') if filter.is_empty() => {
-                    let all = visible.iter().all(|&i| selected[i]);
-                    for &i in &visible {
-                        selected[i] = !all;
-                    }
-                }
-                KeyCode::Down => cursor = (cursor + 1).min(visible.len().saturating_sub(1)),
-                KeyCode::Up => cursor = cursor.saturating_sub(1),
-                KeyCode::Backspace => {
-                    filter.pop();
-                }
-                KeyCode::Char(c) => filter.push(c),
-                _ => {}
-            }
+        Self { items, selected, cursor: 0, filter: String::new() }
+    }
+
+    /// Indices of the items matching the filter.
+    fn visible(&mut self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        let visible: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        self.cursor = self.cursor.min(visible.len().saturating_sub(1));
+        visible
+    }
+
+    fn toggle(&mut self) {
+        if let Some(&i) = self.visible().get(self.cursor) {
+            self.selected[i] = !self.selected[i];
         }
+    }
+
+    fn key(&mut self, k: event::KeyEvent) -> PickerOutcome {
+        match k.code {
+            KeyCode::Enter => {
+                let out: Vec<usize> =
+                    self.selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i).collect();
+                if !out.is_empty() {
+                    return PickerOutcome::Done(out);
+                }
+            }
+            KeyCode::Esc => return PickerOutcome::Done(Vec::new()),
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                return PickerOutcome::Quit;
+            }
+            KeyCode::Tab => self.toggle(),
+            // Once a filter is being typed, letters and spaces are part of
+            // it: wallet names have spaces in them.
+            KeyCode::Char(' ') if self.filter.is_empty() => self.toggle(),
+            KeyCode::Char('a') if self.filter.is_empty() => {
+                let visible = self.visible();
+                let all = visible.iter().all(|&i| self.selected[i]);
+                for &i in &visible {
+                    self.selected[i] = !all;
+                }
+            }
+            KeyCode::Down => {
+                let n = self.visible().len();
+                self.cursor = (self.cursor + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Char(c) => self.filter.push(c),
+            _ => {}
+        }
+        PickerOutcome::Open
     }
 }
 
@@ -1292,6 +1556,118 @@ impl Tui {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    fn press(p: &mut Picker, code: KeyCode) -> PickerOutcome {
+        p.key(event::KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn type_in(p: &mut Picker, text: &str) {
+        for c in text.chars() {
+            assert_eq!(press(p, KeyCode::Char(c)), PickerOutcome::Open);
+        }
+    }
+
+    #[test]
+    fn picker_filter_takes_spaces_and_tab_ticks_while_filtering() {
+        let items: Vec<String> =
+            ["main", "cold storage", "cold spare", "trading"].map(String::from).to_vec();
+        let mut p = Picker::new(&items, &[]);
+        type_in(&mut p, "cold sp");
+        assert_eq!(p.filter, "cold sp");
+        assert!(p.selected.iter().all(|s| !s), "typing a space ticked {:?}", p.selected);
+        assert_eq!(p.visible(), vec![2]);
+        // `a` is a letter of the filter too while one is being typed.
+        type_in(&mut p, "a");
+        assert_eq!(p.visible(), vec![2]);
+        press(&mut p, KeyCode::Tab);
+        assert_eq!(press(&mut p, KeyCode::Enter), PickerOutcome::Done(vec![2]));
+    }
+
+    #[test]
+    fn picker_space_and_a_tick_without_a_filter() {
+        let items: Vec<String> = ["one", "two", "three"].map(String::from).to_vec();
+        let mut p = Picker::new(&items, &[2]);
+        // Enter with nothing ticked keeps the list open; here one is preselected.
+        press(&mut p, KeyCode::Char(' '));
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Tab);
+        assert_eq!(p.selected, vec![true, true, true]);
+        press(&mut p, KeyCode::Char('a'));
+        assert_eq!(p.selected, vec![false, false, false]);
+        assert_eq!(press(&mut p, KeyCode::Enter), PickerOutcome::Open);
+        // Clearing the filter makes Space a toggle again.
+        type_in(&mut p, "t");
+        press(&mut p, KeyCode::Backspace);
+        press(&mut p, KeyCode::Char(' '));
+        assert_eq!(p.selected, vec![false, true, false]);
+        assert_eq!(press(&mut p, KeyCode::Esc), PickerOutcome::Done(vec![]));
+    }
+
+    #[test]
+    fn lost_relay_shows_in_the_status_box_with_a_reconnect_target() {
+        let mut d = Dashboard { relay: "wss://relay.example".into(), ..Default::default() };
+        let area = Rect::new(0, 0, 120, 30);
+        let draw = |d: &Dashboard| {
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal.draw(|f| d.render(f)).unwrap();
+            format!("{}", terminal.backend())
+        };
+        assert!(!draw(&d).contains("disconnected"));
+        d.relay_down = Some("relay closed the connection: load balancing".into());
+        let text = draw(&d);
+        assert!(text.contains("disconnected"), "{text}");
+        assert!(text.contains("load balancing"), "{text}");
+        assert!(text.contains("r or click here to reconnect"), "{text}");
+        assert!(d.header_at(area, 5, 1));
+        assert!(!d.header_at(area, 5, 10));
+    }
+
+    #[test]
+    fn gas_queue_panel_appears_with_entries_and_keeps_hit_tests_right() {
+        let mut d = Dashboard {
+            relay: "wss://relay.example".into(),
+            wallets: vec![WalletRow { name: "main".into(), address: format!("0x{:040x}", 1) }],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 140, 40);
+        let draw = |d: &Dashboard| {
+            let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            terminal.draw(|f| d.render(f)).unwrap();
+            format!("{}", terminal.backend())
+        };
+        assert!(!draw(&d).contains("Gas queue"));
+        let (_, _, before, _, _) = d.layout(area);
+        let item = |nonce: u64, state: State| Queued {
+            hash: format!("0x{nonce:064x}"),
+            chain: 1,
+            from: alloy_primitives::Address::repeat_byte(1),
+            wallet: "main".into(),
+            nonce,
+            raw: "0x02".into(),
+            to: "0xabc".into(),
+            value: alloy_primitives::U256::from(10u64.pow(17)),
+            max_fee: 9_500_000_000,
+            priority_fee: 500_000_000,
+            wait: Wait::Week,
+            created: nonce,
+            state,
+            broadcasts: 2,
+            last_broadcast: None,
+            seen_base_fee: Some(14_000_000_000),
+            done_at: None,
+        };
+        d.queue = vec![item(3, State::Mined { block: 77, success: true }), item(4, State::Waiting)];
+        let text = draw(&d);
+        assert!(text.contains("Gas queue (1 waiting)"), "{text}");
+        assert!(text.contains("gas 14 → sends at ≤ 9 gwei"), "{text}");
+        assert!(text.contains("mined #77"), "{text}");
+        assert!(text.find("waiting").unwrap() < text.find("mined #77").unwrap(), "{text}");
+        assert!(text.contains("0.1 ETH"), "{text}");
+        // The wallets panel moves down, and clicks follow it.
+        let (_, _, after, _, _) = d.layout(area);
+        assert_eq!(after.y, before.y + 4);
+        assert_eq!(d.wallet_at(area, after.x + 2, after.y + 1), Some(0));
+    }
 
     #[test]
     fn dashboard_renders_without_panicking() {

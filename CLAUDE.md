@@ -45,6 +45,17 @@
   spec is outdated; the JS `sign-client` engine and the reference
   `react-wallet-v2` are the source of truth. `wc_sessionAuthenticate` is
   legacy and intentionally unsupported.
+- `src/walletconnect/queue.rs`: the gas queue (`send-tx --cheapest`, the
+  `d`/`w` answers to a send prompt): fee target from `eth_feeHistory`,
+  `queue.json` under its own lock, `tick` (broadcast/rebroadcast/settle,
+  chain calls made without holding the lock) and the dashboard's worker
+  thread. Queued nonces feed `prepare_transaction`'s `nonce_floor`.
+  `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market
+  and a nonce-ordered pool) cover it end to end.
+- `src/update.rs` + `build.rs`: startup update check. `build.rs` records
+  the git commit; the check compares it with GitHub's `main` (only at a
+  terminal, or with `OPWALLET_UPDATE_URL` in tests) and offers
+  `cargo install --git`.
 - `src/cli/`: both programs' command lines. Shared arguments are defined
   once in `mod.rs`; `opwallet.rs` and `wcapp.rs` hold each `Cli`. Env vars
   are applied at parse time from a prefix (`OPWALLET_`/`WCAPP_` + arg id).

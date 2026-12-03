@@ -16,6 +16,7 @@ use opwallet::{
     walletconnect::{
         self,
         eth::{self, Account, Opener, RpcClient},
+        queue::{self, Queue, Wait},
         session::RpcError,
         store::{self, SessionStore},
         ui::{self, Ui},
@@ -44,6 +45,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(d) => d,
         None => store::default_dir()?,
     };
+    opwallet::update::on_startup("opwallet", ENV_PREFIX, &state_dir);
 
     let Some(command) = cli.command else {
         return serve(&store, vault, &state_dir, cli.serve, None);
@@ -89,10 +91,14 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::SignTx { wallet, tx, chain } => {
-            transaction(&store, vault, &wallet.name, &tx, chain, false)
+            transaction(&store, vault, &state_dir, &wallet.name, &tx, chain, Send::No)
         }
-        Commands::SendTx { wallet, tx, chain } => {
-            transaction(&store, vault, &wallet.name, &tx, chain, true)
+        Commands::SendTx { wallet, tx, chain, cheapest } => {
+            let send = cheapest.map(Send::Cheapest).unwrap_or(Send::Now);
+            transaction(&store, vault, &state_dir, &wallet.name, &tx, chain, send)
+        }
+        Commands::Queue { output, watch, interval, drop, chain } => {
+            queue_command(&state_dir, output, watch, interval, drop, chain)
         }
         Commands::Connect { name, uri, serve: args } => {
             serve(&store, vault, &state_dir, args, Some((uri, name)))
@@ -115,13 +121,27 @@ fn rpc_error(e: RpcError) -> anyhow::Error {
 
 /// `sign-tx` / `send-tx`: build the transaction from public data (address
 /// field, chain), show it, then read the seed once to sign it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Send {
+    No,
+    Now,
+    Cheapest(Wait),
+}
+
+fn chain_rpc(chain: ChainArgs) -> Result<RpcClient> {
+    let overrides = walletconnect::parse_rpc_overrides(&chain.rpc.rpc)?;
+    let project = cli::project_id(chain.project_id, &[LEGACY_PROJECT_ID_VAR]).unwrap_or_default();
+    Ok(RpcClient::new(&project, overrides))
+}
+
 fn transaction(
     store: &OpCli,
     vault: Option<&str>,
+    state_dir: &std::path::Path,
     name: &str,
     tx: &TxArgs,
     chain: ChainArgs,
-    broadcast: bool,
+    send: Send,
 ) -> Result<()> {
     let address: Address = store
         .get_address(name, vault)?
@@ -129,27 +149,120 @@ fn transaction(
         .trim()
         .parse()
         .with_context(|| format!("wallet {name:?} has an invalid address"))?;
-    let overrides = walletconnect::parse_rpc_overrides(&chain.rpc.rpc)?;
-    let project = cli::project_id(chain.project_id, &[LEGACY_PROJECT_ID_VAR]).unwrap_or_default();
-    let rpc = RpcClient::new(&project, overrides);
-    let prepared = eth::prepare_transaction(&tx.to_json(address), &rpc, tx.chain, address)
-        .map_err(rpc_error)?;
+    let rpc = chain_rpc(chain)?;
+    // Signing only: the queue is not consulted, so a nonce the chain gives
+    // may collide with a queued transaction. Pass --nonce to choose.
+    let (ahead, floor) =
+        if send == Send::No { (0, None) } else { eth::queued_ahead(state_dir, tx.chain, address)? };
+    let mut prepared =
+        eth::prepare_transaction(&tx.to_json(address), &rpc, tx.chain, address, floor)
+            .map_err(rpc_error)?;
     let account = Account { name: name.to_string(), address };
-    eprintln!("{}", eth::describe(&prepared, tx.chain, &account));
+    let mut plan = None;
+    if let Send::Cheapest(wait) = send {
+        let target = queue::target(&rpc, tx.chain, wait)
+            .context("could not work out a low gas price; nothing was signed")?;
+        prepared = prepared.with_target(&target);
+        plan = Some(eth::describe_target(&target, wait, &prepared));
+    }
+    let mut description = eth::describe(&prepared, tx.chain, &account);
+    if ahead > 0 {
+        description.push_str(&eth::waits_behind(ahead));
+    }
+    eprintln!("{description}");
+    if let Some(plan) = &plan {
+        eprintln!("{plan}");
+    }
 
     let (_, w) = load(store, vault, name)?;
     if w.address() != address {
         bail!("1Password item {name:?} no longer derives {address}");
     }
+    if let Send::Cheapest(wait) = send {
+        let item = eth::queue_transaction(state_dir, prepared, tx.chain, &account, wait, |p| {
+            eth::sign_transaction(p, &w)
+        })?;
+        drop(w);
+        // Gas may already be that low.
+        let (events, _) = queue::tick_dir(state_dir, &rpc)?;
+        for e in &events {
+            eprintln!("{e}");
+        }
+        if events.is_empty() {
+            eprintln!(
+                "queued: the dashboard (`opwallet`) or `opwallet queue --watch` broadcasts it \
+                 when gas comes down"
+            );
+        }
+        println!("{}", item.hash);
+        return Ok(());
+    }
     let raw = hex::encode_prefixed(eth::sign_transaction(prepared, &w)?);
     drop(w);
-    if !broadcast {
+    if send == Send::No {
         println!("{raw}");
         return Ok(());
     }
     let hash = rpc.call(tx.chain, "eth_sendRawTransaction", json!([raw]))?;
     println!("{}", hash.as_str().map(str::to_string).unwrap_or_else(|| hash.to_string()));
     Ok(())
+}
+
+fn queue_command(
+    state_dir: &std::path::Path,
+    output: OutputArgs,
+    watch: bool,
+    interval: u64,
+    drop: Option<String>,
+    chain: ChainArgs,
+) -> Result<()> {
+    if let Some(hash) = drop {
+        let mut q = Queue::open(state_dir)?;
+        let item = q.drop_item(&hash)?;
+        let note = if item.broadcasts > 0 {
+            "; it was already broadcast and may still be mined"
+        } else {
+            ""
+        };
+        eprintln!("dropped {}{note}", item.hash);
+        return Ok(());
+    }
+    if !watch {
+        let items = Queue::open(state_dir)?.file.items;
+        if output.json {
+            println!("{}", serde_json::to_string_pretty(&items)?);
+        } else if items.is_empty() {
+            println!("The gas queue is empty.");
+        } else {
+            for item in &items {
+                println!("{}", queue::describe(item));
+            }
+        }
+        return Ok(());
+    }
+    let rpc = chain_rpc(chain)?;
+    let stop = ui::install_ctrlc();
+    loop {
+        let (events, items) = queue::tick_dir(state_dir, &rpc)?;
+        for e in &events {
+            if output.json {
+                println!("{}", json!({ "event": e.to_string() }));
+            } else {
+                println!("{e}");
+            }
+        }
+        if !items.iter().any(|q| !q.done()) {
+            eprintln!("nothing left waiting in the gas queue");
+            return Ok(());
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(interval.max(1));
+        while std::time::Instant::now() < until {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 }
 
 fn doctor(store: &dyn SecretStore, vault: Option<&str>) -> Result<()> {

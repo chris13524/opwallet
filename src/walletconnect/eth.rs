@@ -14,9 +14,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{
+    queue::{self, Queue, Queued, Wait},
     session::RpcError,
     tenderly::{self, SimulationRequest, TenderlyProject},
-    ui::{Ui, run_busy},
+    ui::{SendChoice, Ui, run_busy},
     verify::Deferred,
 };
 use crate::wallet::Wallet;
@@ -40,6 +41,7 @@ impl<F: Fn(&str) -> Result<Wallet>> Opener for F {
 }
 
 /// JSON-RPC client for chain reads and broadcasts.
+#[derive(Clone)]
 pub struct RpcClient {
     project_id: String,
     overrides: HashMap<u64, String>,
@@ -51,7 +53,11 @@ impl RpcClient {
         Self {
             project_id: project_id.to_string(),
             overrides,
-            agent: ureq::Agent::new_with_defaults(),
+            // Bounded, so a hung endpoint cannot freeze the dashboard.
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .build()
+                .into(),
         }
     }
 
@@ -104,7 +110,16 @@ pub struct RequestContext<'a> {
     /// (`request.expiryTimestamp`). Approving after it would act on a
     /// request whose sender has given up and may already have retried.
     pub expiry: Option<u64>,
+    /// The gas queue, offered for `eth_sendTransaction`. `None` hides it.
+    pub queue: Option<QueueAccess<'a>>,
     pub ui: &'a mut dyn Ui,
+}
+
+/// Where queued transactions go, and how to tell whoever broadcasts them.
+#[derive(Clone, Copy)]
+pub struct QueueAccess<'a> {
+    pub dir: &'a std::path::Path,
+    pub wake: &'a dyn Fn(),
 }
 
 /// Sign API error code for a request that expired.
@@ -130,16 +145,35 @@ fn internal(e: anyhow::Error) -> RpcError {
 /// A request that expires while the prompt is open is refused even if the
 /// user says yes.
 fn confirm(ctx: &mut RequestContext<'_>, title: &str, body: &str) -> Result<bool, RpcError> {
+    ask(ctx, title, body, |ui, t, b| ui.confirm(t, b), |yes| *yes)
+}
+
+/// [`confirm`] for a transaction to send, which may also wait for low gas.
+fn confirm_send(
+    ctx: &mut RequestContext<'_>,
+    title: &str,
+    body: &str,
+) -> Result<SendChoice, RpcError> {
+    ask(ctx, title, body, |ui, t, b| ui.confirm_send(t, b), |c| *c != SendChoice::Reject)
+}
+
+fn ask<T>(
+    ctx: &mut RequestContext<'_>,
+    title: &str,
+    body: &str,
+    prompt: impl FnOnce(&mut dyn Ui, &str, &str) -> Result<T>,
+    approved: impl Fn(&T) -> bool,
+) -> Result<T, RpcError> {
     if expired(ctx.expiry) {
         return Err(expired_error());
     }
     let (title, body) = ctx.verify.decorate(ctx.ui, &format!("{}: {title}", ctx.dapp), body);
-    let approved = ctx.ui.confirm(&title, &body).map_err(internal)?;
-    if approved && expired(ctx.expiry) {
+    let answer = prompt(ctx.ui, &title, &body).map_err(internal)?;
+    if approved(&answer) && expired(ctx.expiry) {
         ctx.ui.warn(&format!("{}: the request expired while waiting; not signing", ctx.dapp));
         return Err(expired_error());
     }
-    Ok(approved)
+    Ok(answer)
 }
 
 fn hex_quantity<T: TryFrom<u128>>(v: &Value, name: &str) -> Result<Option<T>, RpcError> {
@@ -398,12 +432,15 @@ pub enum Prepared {
 
 /// Turn an `eth_sendTransaction`-style object into a complete transaction
 /// from `from_addr`, asking the chain for whatever it leaves out (nonce, gas
-/// limit, fees).
+/// limit, fees). A missing nonce is at least `nonce_floor`: the nonce after
+/// the account's transactions waiting in the gas queue, which the chain
+/// does not know about yet.
 pub fn prepare_transaction(
     tx: &Value,
     rpc: &RpcClient,
     chain_id: u64,
     from_addr: Address,
+    nonce_floor: Option<u64>,
 ) -> Result<Prepared, RpcError> {
     let to = parse_address(tx, "to")?;
     let value: U256 = match tx.get("value") {
@@ -435,7 +472,9 @@ pub fn prepare_transaction(
             let v = rpc
                 .call(chain_id, "eth_getTransactionCount", json!([from_addr, "pending"]))
                 .map_err(internal)?;
-            hex_quantity(&json!({ "n": v }), "n")?.ok_or_else(|| RpcError::internal("bad nonce"))?
+            let n: u64 = hex_quantity(&json!({ "n": v }), "n")?
+                .ok_or_else(|| RpcError::internal("bad nonce"))?;
+            n.max(nonce_floor.unwrap_or(0))
         }
     };
     let gas_limit: u64 = match hex_quantity(tx, "gas")?.or(hex_quantity(tx, "gasLimit")?) {
@@ -570,6 +609,144 @@ pub fn describe(p: &Prepared, chain_id: u64, from: &Account) -> String {
     )
 }
 
+impl Prepared {
+    pub fn nonce(&self) -> u64 {
+        match self {
+            Prepared::Legacy(t) => t.nonce,
+            Prepared::Eip1559(t) => t.nonce,
+        }
+    }
+
+    /// The most per gas this transaction may pay.
+    pub fn max_fee(&self) -> u128 {
+        match self {
+            Prepared::Legacy(t) => t.gas_price,
+            Prepared::Eip1559(t) => t.max_fee_per_gas,
+        }
+    }
+
+    fn summary(&self) -> (String, U256) {
+        let (to, value) = match self {
+            Prepared::Legacy(t) => (t.to, t.value),
+            Prepared::Eip1559(t) => (t.to, t.value),
+        };
+        let to = match to {
+            TxKind::Call(a) => a.to_string(),
+            TxKind::Create => "<contract creation>".to_string(),
+        };
+        (to, value)
+    }
+
+    /// The same transaction priced for the gas queue: an EIP-1559
+    /// transaction with `target`'s fees, never above what was approved.
+    pub fn with_target(self, target: &queue::Target) -> Prepared {
+        let cap = self.max_fee();
+        let max_fee = target.max_fee.min(cap);
+        let priority = target.priority_fee.min(max_fee);
+        let (chain_id, nonce, gas_limit, to, value, input) = match self {
+            Prepared::Legacy(t) => {
+                (t.chain_id.unwrap_or_default(), t.nonce, t.gas_limit, t.to, t.value, t.input)
+            }
+            Prepared::Eip1559(t) => (t.chain_id, t.nonce, t.gas_limit, t.to, t.value, t.input),
+        };
+        Prepared::Eip1559(TxEip1559 {
+            chain_id,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: priority,
+            to,
+            value,
+            access_list: Default::default(),
+            input,
+        })
+    }
+}
+
+/// What waiting for `wait`'s cheapest gas looks like, for the user.
+pub fn describe_target(target: &queue::Target, wait: Wait, p: &Prepared) -> String {
+    let sends_at = p.max_fee().saturating_sub(match p {
+        Prepared::Eip1559(t) => t.max_priority_fee_per_gas,
+        Prepared::Legacy(_) => 0,
+    });
+    let sampled = if target.blocks_read < target.blocks_in_window {
+        format!(" (sampled {} of {} blocks)", target.blocks_read, target.blocks_in_window)
+    } else {
+        String::new()
+    };
+    format!(
+        "lowest base fee of the last {}: {} gwei{sampled}; now {} gwei.\n\
+         Signed with max fee {} gwei, tip {} gwei; it is broadcast once the base fee is at or below {} gwei.",
+        wait.label(),
+        queue::gwei(target.lowest_base_fee),
+        queue::gwei(target.current_base_fee),
+        queue::gwei(p.max_fee()),
+        queue::gwei(match p {
+            Prepared::Eip1559(t) => t.max_priority_fee_per_gas,
+            Prepared::Legacy(t) => t.gas_price,
+        }),
+        queue::gwei(sends_at),
+    )
+}
+
+/// The account's unfinished queued transactions: how many, and the nonce
+/// after them.
+pub fn queued_ahead(
+    dir: &std::path::Path,
+    chain: u64,
+    from: Address,
+) -> Result<(usize, Option<u64>)> {
+    let q = Queue::open(dir)?;
+    Ok((q.pending_for(chain, from).count(), q.next_nonce(chain, from)))
+}
+
+/// A note for the approval prompt when `n` queued transactions come first.
+pub fn waits_behind(n: usize) -> String {
+    format!("\nqueue:     goes after {n} transaction(s) from this account waiting in the gas queue")
+}
+
+/// Sign `p` priced for `wait` and put it in the queue at `dir`.
+pub fn queue_transaction(
+    dir: &std::path::Path,
+    p: Prepared,
+    chain: u64,
+    from: &Account,
+    wait: Wait,
+    sign: impl FnOnce(Prepared) -> Result<Vec<u8>>,
+) -> Result<Queued> {
+    let (to, value) = p.summary();
+    let nonce = p.nonce();
+    let (max_fee, priority_fee) = match &p {
+        Prepared::Eip1559(t) => (t.max_fee_per_gas, t.max_priority_fee_per_gas),
+        Prepared::Legacy(t) => (t.gas_price, t.gas_price),
+    };
+    let raw = sign(p)?;
+    let item = Queued {
+        hash: queue::tx_hash(&raw),
+        chain,
+        from: from.address,
+        wallet: from.name.clone(),
+        nonce,
+        raw: hex::encode_prefixed(&raw),
+        to,
+        value,
+        max_fee,
+        priority_fee,
+        wait,
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        state: queue::State::Waiting,
+        broadcasts: 0,
+        last_broadcast: None,
+        seen_base_fee: None,
+        done_at: None,
+    };
+    Queue::open(dir)?.add(item.clone())?;
+    Ok(item)
+}
+
 /// Link that opens `p` pre-filled in Tenderly's simulator (none for
 /// contract creation, which the simulator cannot take).
 fn tenderly_link(p: &Prepared, from: Address, project: Option<&TenderlyProject>) -> Option<String> {
@@ -622,18 +799,66 @@ fn transaction(
         .ok_or_else(|| RpcError::invalid_params("expected [transaction]"))?;
     let account = resolve_account(ctx, parse_address(tx, "from")?)?.clone();
     let (rpc, chain_id) = (ctx.rpc, ctx.chain_id);
+    let queue = if broadcast { ctx.queue } else { None };
+    let (ahead, floor) = match queue {
+        Some(q) => queued_ahead(q.dir, chain_id, account.address).map_err(internal)?,
+        None => (0, None),
+    };
     let prepared = run_busy(ctx.ui, "Fetching nonce, gas and fees from the chain", || {
-        prepare_transaction(tx, rpc, chain_id, account.address)
+        prepare_transaction(tx, rpc, chain_id, account.address, floor)
     })?;
     let verb = if broadcast { "Send" } else { "Sign" };
     let title = format!("{verb} transaction from {}", account.name);
     let mut body = describe(&prepared, ctx.chain_id, &account);
+    if ahead > 0 {
+        body.push_str(&waits_behind(ahead));
+    }
     if let Some(link) = tenderly_link(&prepared, account.address, ctx.tenderly) {
         ctx.ui.copyable(&format!("Tenderly simulation link (eip155:{})", ctx.chain_id), &link);
         body.push_str(&format!("\n\nsimulate this transaction in Tenderly:\n{link}"));
     }
-    if !confirm(ctx, &title, &body)? {
-        return Err(RpcError::user_rejected());
+    let choice = match queue {
+        Some(_) => confirm_send(ctx, &title, &body)?,
+        None if confirm(ctx, &title, &body)? => SendChoice::Now,
+        None => SendChoice::Reject,
+    };
+    let wait = match choice {
+        SendChoice::Reject => return Err(RpcError::user_rejected()),
+        SendChoice::Now => None,
+        SendChoice::Wait(w) => Some(w),
+    };
+    if let (Some(wait), Some(q)) = (wait, queue) {
+        let target =
+            run_busy(ctx.ui, &format!("Reading the last {} of gas prices", wait.label()), || {
+                queue::target(rpc, chain_id, wait)
+            })
+            .map_err(|e| {
+                internal(e.context("could not work out a low gas price; nothing was signed"))
+            })?;
+        let priced = prepared.with_target(&target);
+        let plan = describe_target(&target, wait, &priced);
+        let opener = ctx.opener;
+        let name = account.name.clone();
+        let wallet =
+            run_busy(ctx.ui, &format!("Waiting for 1Password to unlock {name:?}"), move || {
+                opener.open(&name)
+            })
+            .map_err(internal)?;
+        if wallet.address() != account.address {
+            return Err(RpcError::internal(format!(
+                "1Password item {:?} no longer derives {}",
+                account.name, account.address
+            )));
+        }
+        let item = queue_transaction(q.dir, priced, chain_id, &account, wait, |p| {
+            sign_transaction(p, &wallet)
+        })
+        .map_err(internal)?;
+        drop(wallet);
+        ctx.ui.log(&format!("queued transaction {} for low gas: {plan}", item.hash));
+        ctx.ui.copyable(&format!("tx hash on eip155:{chain_id}"), &item.hash);
+        (q.wake)();
+        return Ok(json!(item.hash));
     }
     let raw = sign_prepared(prepared, ctx, &account)?;
     let raw_hex = hex::encode_prefixed(&raw);

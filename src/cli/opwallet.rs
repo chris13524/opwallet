@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use super::{DisconnectArgs, MessageArgs, OutputArgs, RelayArgs, TxArgs, TypedDataArgs};
-use crate::wallet::DEFAULT_DERIVATION_PATH;
+use crate::{wallet::DEFAULT_DERIVATION_PATH, walletconnect::queue::Wait};
 
 /// Environment variable prefix (`OPWALLET_VAULT`, ...).
 pub const ENV_PREFIX: &str = "OPWALLET";
@@ -186,6 +186,37 @@ pub enum Commands {
 
         #[command(flatten)]
         tx: TxArgs,
+
+        #[command(flatten)]
+        chain: ChainArgs,
+
+        /// Instead of paying for the next few blocks, sign for the lowest base
+        /// fee of the last day or week and put it in the gas queue, which
+        /// broadcasts it once gas comes down that far (see `opwallet queue`).
+        /// Prints the hash it will have. Overrides the fee flags.
+        #[arg(long, value_enum, value_name = "WINDOW")]
+        cheapest: Option<Wait>,
+    },
+
+    /// List transactions waiting in the gas queue for low gas, or run it.
+    /// The dashboard runs the queue while it is open.
+    Queue {
+        #[command(flatten)]
+        output: OutputArgs,
+
+        /// Keep checking gas prices and broadcasting until nothing is left
+        /// waiting.
+        #[arg(long)]
+        watch: bool,
+
+        /// Seconds between checks with --watch.
+        #[arg(long, default_value_t = 30, requires = "watch")]
+        interval: u64,
+
+        /// Forget a queued transaction (hash or unique prefix). One already
+        /// broadcast may still be mined.
+        #[arg(long, value_name = "HASH", conflicts_with = "watch")]
+        drop: Option<String>,
 
         #[command(flatten)]
         chain: ChainArgs,

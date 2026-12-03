@@ -5,5 +5,6 @@ pub mod cli;
 pub mod harden;
 pub mod onepassword;
 pub mod secret;
+pub mod update;
 pub mod wallet;
 pub mod walletconnect;

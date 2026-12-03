@@ -49,6 +49,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(d) => d,
         None => store::default_dir_for("wcapp")?,
     };
+    opwallet::update::on_startup("wcapp", ENV_PREFIX, &state_dir);
     let timeout = Duration::from_secs(cli.timeout.max(1));
     let mut note = |line: &str| eprintln!("{line}");
     let net = Net { dir: &state_dir, timeout };

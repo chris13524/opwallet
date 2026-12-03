@@ -10,6 +10,7 @@ pub mod auth;
 pub mod crypto;
 pub mod dapp;
 pub mod eth;
+pub mod queue;
 pub mod relay;
 pub mod session;
 pub mod store;
@@ -39,8 +40,10 @@ pub use verify::VERIFY_SERVER;
 
 /// How long to wait for the dapp's session proposal after pairing.
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(300);
-/// Reconnect attempts before giving up on the relay.
-const MAX_RECONNECTS: u32 = 5;
+/// How often the gas queue is checked against the chain.
+const QUEUE_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest wait between automatic reconnect attempts (plain mode).
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(300);
 /// How often to look for sessions to extend or drop.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Extend a session once it has less than this much of its lifetime left.
@@ -379,6 +382,36 @@ struct Service<'a> {
     verifier: verify::Verifier,
     ui: &'a mut dyn Ui,
     exit_when_idle: bool,
+    /// Set while the relay connection is lost: why, and (plain mode only)
+    /// when to try again.
+    relay_down: Option<RelayDown>,
+    /// Pokes the gas queue worker; its reports come back on `queue_updates`.
+    queue_wake: std::sync::mpsc::Sender<()>,
+    queue_updates: std::sync::mpsc::Receiver<queue::Update>,
+    /// Last worker error shown, so a lasting one is said once.
+    queue_error: Option<String>,
+}
+
+struct RelayDown {
+    reason: String,
+    /// Failed reconnect attempts since the connection was lost.
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+/// What to do once the relay connection is lost, after `failures` failed
+/// attempts to restore it. With someone at the dashboard, wait for them to
+/// ask: the relay drops idle sockets for load balancing all the time, and
+/// reconnecting a wallet nobody is using costs both ends for nothing. Plain
+/// mode has nobody to ask, so it keeps trying, backing off, and never exits.
+fn reconnect_plan(on_demand: bool, failures: u32) -> Option<Duration> {
+    if on_demand {
+        return None;
+    }
+    Some(match failures {
+        0 => Duration::ZERO,
+        n => (Duration::from_secs(1 << n.min(9))).min(MAX_RECONNECT_DELAY),
+    })
 }
 
 /// Run the WalletConnect service: resume the saved sessions, pair with
@@ -430,6 +463,9 @@ pub fn run(
         Relay::connect_as(&relay_url, &project_id, client_key)
     })?;
 
+    let rpc = RpcClient::new(&opts.project_id, opts.rpc_overrides);
+    let (queue_wake, queue_updates) =
+        queue::spawn_worker(store.dir().to_path_buf(), rpc.clone(), QUEUE_INTERVAL);
     let mut svc = Service {
         relay,
         store,
@@ -438,11 +474,15 @@ pub fn run(
         sessions,
         metadata: opts.metadata,
         wallets,
-        rpc: RpcClient::new(&opts.project_id, opts.rpc_overrides),
+        rpc,
         tenderly: opts.tenderly,
         verifier: verify::Verifier::new(opts.verify_server),
         ui,
         exit_when_idle: opts.exit_when_idle,
+        relay_down: None,
+        queue_wake,
+        queue_updates,
+        queue_error: None,
     };
     svc.resume()?;
     if let Some(req) = initial {
@@ -497,7 +537,6 @@ impl Service<'_> {
     }
 
     fn serve(&mut self) -> Result<()> {
-        let mut reconnects = 0u32;
         let mut last_maintenance = Instant::now();
         loop {
             match self.ui.poll()? {
@@ -518,32 +557,32 @@ impl Service<'_> {
                     }
                 }
             }
+            self.queue_reports();
+            if self.relay_down.is_some() {
+                if self
+                    .relay_down
+                    .as_ref()
+                    .and_then(|d| d.retry_at)
+                    .is_some_and(|t| Instant::now() >= t)
+                {
+                    self.reconnect();
+                }
+                // Nothing to read; the relay socket's read timeout no longer
+                // paces this loop.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             let incoming = match self.relay.next_incoming() {
                 Ok(x) => x,
                 Err(e) => {
-                    reconnects += 1;
-                    if reconnects > MAX_RECONNECTS {
-                        self.persist();
-                        return Err(e.context("giving up on the relay"));
-                    }
-                    self.ui.warn(&format!(
-                        "relay error: {e:#}; reconnecting ({reconnects}/{MAX_RECONNECTS})"
-                    ));
-                    std::thread::sleep(Duration::from_secs(1 << reconnects.min(4)));
-                    let relay = &mut self.relay;
-                    if let Err(e) =
-                        ui::run_busy(self.ui, "Reconnecting to the relay", || relay.reconnect())
-                    {
-                        self.ui.warn(&format!("reconnect failed: {e:#}"));
-                    }
+                    self.relay_lost(format!("{e:#}"), 0);
                     continue;
                 }
             };
-            if let Some(incoming) = incoming {
-                reconnects = 0;
-                if let Err(e) = self.handle(incoming) {
-                    self.ui.warn(&format!("{e:#}"));
-                }
+            if let Some(incoming) = incoming
+                && let Err(e) = self.handle(incoming)
+            {
+                self.ui.warn(&format!("{e:#}"));
             }
             self.expire_pairings()?;
             if last_maintenance.elapsed() > MAINTENANCE_INTERVAL {
@@ -559,9 +598,89 @@ impl Service<'_> {
         }
     }
 
+    /// Show what the gas queue worker did since last time.
+    fn queue_reports(&mut self) {
+        while let Ok(update) = self.queue_updates.try_recv() {
+            for e in &update.events {
+                match e {
+                    queue::Event::Failed { .. }
+                    | queue::Event::Replaced { .. }
+                    | queue::Event::Mined { success: false, .. } => self.ui.warn(&e.to_string()),
+                    _ => self.ui.log(&e.to_string()),
+                }
+            }
+            if update.error != self.queue_error {
+                if let Some(err) = &update.error {
+                    self.ui.warn(&format!("gas queue: {err}"));
+                }
+                self.queue_error = update.error.clone();
+            }
+            if update.error.is_none() {
+                self.ui.queue(&update.items);
+            }
+        }
+    }
+
+    /// Record a lost relay connection and plan the next attempt.
+    fn relay_lost(&mut self, reason: String, failures: u32) {
+        self.persist();
+        let delay = reconnect_plan(self.ui.reconnects_on_demand(), failures);
+        match delay {
+            None => self.ui.warn(&format!("relay connection lost: {reason}")),
+            Some(d) if d.is_zero() => self.ui.warn(&format!("relay error: {reason}; reconnecting")),
+            Some(d) => {
+                self.ui.warn(&format!("relay error: {reason}; trying again in {}s", d.as_secs()))
+            }
+        }
+        self.ui.relay_down(Some(&reason));
+        self.relay_down =
+            Some(RelayDown { reason, failures, retry_at: delay.map(|d| Instant::now() + d) });
+    }
+
+    /// Try to restore the relay connection now.
+    fn reconnect(&mut self) -> bool {
+        let failures = self.relay_down.as_ref().map(|d| d.failures).unwrap_or(0);
+        let relay = &mut self.relay;
+        match ui::run_busy(self.ui, "Reconnecting to the relay", || relay.reconnect()) {
+            Ok(()) => {
+                self.relay_down = None;
+                self.ui.relay_down(None);
+                self.ui.log("reconnected to the relay");
+                self.persist();
+                true
+            }
+            Err(e) => {
+                self.relay_lost(format!("reconnect failed: {e:#}"), failures + 1);
+                false
+            }
+        }
+    }
+
+    /// Reconnect first if the relay is down; for actions that need it.
+    fn need_relay(&mut self) -> Result<()> {
+        if self.relay_down.is_some() && !self.reconnect() {
+            let reason = self.relay_down.as_ref().map(|d| d.reason.clone()).unwrap_or_default();
+            bail!("not connected to the relay ({reason})");
+        }
+        Ok(())
+    }
+
     fn act(&mut self, action: UiAction) -> Result<()> {
+        if matches!(
+            action,
+            UiAction::SwitchAccount(_)
+                | UiAction::NewConnection
+                | UiAction::Disconnect
+                | UiAction::EditWallets
+        ) {
+            self.need_relay()?;
+        }
         match action {
             UiAction::Idle | UiAction::Quit => Ok(()),
+            UiAction::Reconnect => {
+                self.reconnect();
+                Ok(())
+            }
             UiAction::SwitchAccount(idx) => self.switch_account(idx),
             UiAction::SelectSession(idx) => {
                 self.selected = self.entries().get(idx).cloned();
@@ -1273,6 +1392,10 @@ impl Service<'_> {
                             &plaintext,
                             inc.attestation.clone(),
                         );
+                        let queue_wake = &self.queue_wake;
+                        let wake = || {
+                            let _ = queue_wake.send(());
+                        };
                         let mut ctx = RequestContext {
                             dapp: &peer_name,
                             accounts: &s.accounts,
@@ -1283,6 +1406,7 @@ impl Service<'_> {
                             tenderly: self.tenderly.as_ref(),
                             verify: verify::Deferred::new(&self.verifier, evidence, &s.peer),
                             expiry: request.get("expiryTimestamp").and_then(Value::as_u64),
+                            queue: Some(eth::QueueAccess { dir: self.store.dir(), wake: &wake }),
                             ui: self.ui,
                         };
                         eth::handle(req_method, &req_params, &mut ctx)
@@ -1439,6 +1563,18 @@ pub fn select_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_waits_for_the_dashboard_and_backs_off_in_plain_mode() {
+        for failures in 0..20 {
+            assert_eq!(reconnect_plan(true, failures), None);
+        }
+        assert_eq!(reconnect_plan(false, 0), Some(Duration::ZERO));
+        assert_eq!(reconnect_plan(false, 1), Some(Duration::from_secs(2)));
+        assert_eq!(reconnect_plan(false, 3), Some(Duration::from_secs(8)));
+        // Never gives up; the wait stops growing.
+        assert_eq!(reconnect_plan(false, 1000), Some(MAX_RECONNECT_DELAY));
+    }
 
     #[test]
     fn rpc_override_parsing() {

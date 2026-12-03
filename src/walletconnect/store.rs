@@ -186,17 +186,53 @@ impl SessionStore {
 
     /// Replace `file` in the directory with `value` as JSON, atomically.
     pub fn save_json<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
-        let path = self.dir.join(file);
-        let tmp = self.dir.join(format!("{file}.tmp"));
-        let mut body = Zeroizing::new(serde_json::to_string_pretty(value)?);
-        body.push('\n');
-        let _ = fs::remove_file(&tmp);
-        let mut file = private_file(&tmp)?;
-        file.write_all(body.as_bytes())
-            .and_then(|_| file.sync_all())
-            .with_context(|| format!("could not write {}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))
+        write_json(&self.dir, file, value)
+    }
+}
+
+/// Replace `dir/file` with `value` as private JSON, atomically. Callers
+/// hold the lock that guards the file.
+fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> Result<()> {
+    let path = dir.join(file);
+    let tmp = dir.join(format!("{file}.tmp"));
+    let mut body = Zeroizing::new(serde_json::to_string_pretty(value)?);
+    body.push('\n');
+    let _ = fs::remove_file(&tmp);
+    let mut f = private_file(&tmp)?;
+    f.write_all(body.as_bytes())
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("could not write {}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))
+}
+
+/// A lock of its own on one file in the state directory, independent of the
+/// sessions lock, held while this value lives (waits for other holders).
+pub struct FileLock {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl FileLock {
+    pub fn acquire(dir: &Path, name: &str) -> Result<Self> {
+        create_private_dir(dir)?;
+        let lock_path = dir.join(format!("{name}.lock"));
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("could not open {}", lock_path.display()))?;
+        lock_blocking(&lock).with_context(|| format!("could not lock {}", lock_path.display()))?;
+        Ok(Self { dir: dir.to_path_buf(), _lock: lock })
+    }
+
+    pub fn read_json<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {
+        read_json(&self.dir, file)
+    }
+
+    pub fn save_json<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
+        write_json(&self.dir, file, value)
     }
 }
 

@@ -9,7 +9,9 @@ use ::opwallet::cli::{self, opwallet, wcapp};
 use clap::Command;
 
 /// Commands only one program has.
-const ONLY_OPWALLET: &[&str] = &["create", "verify"];
+// `queue` is the wallet's own: transactions wcapp sends wait in the
+// wallet's queue, chosen there when approving.
+const ONLY_OPWALLET: &[&str] = &["create", "verify", "queue"];
 const ONLY_WCAPP: &[&str] = &[];
 
 /// Flags each program has everywhere, about how it reaches its keys.
@@ -24,7 +26,9 @@ const DIFFERENCES: &[(&str, &[&str], &[&str])] = &[
     ("sign-typed-data", &[], &["--project-id", "--relay-url"]),
     // opwallet talks to the chain itself; wcapp's wallet does that.
     ("sign-tx", &["--rpc"], &["--relay-url"]),
-    ("send-tx", &["--rpc"], &["--relay-url"]),
+    // Waiting for low gas is the wallet's call, made in its approval prompt;
+    // WalletConnect has no way to ask for it.
+    ("send-tx", &["--rpc", "--cheapest"], &["--relay-url"]),
     // Opposite ends of a pairing: opwallet takes a dapp's URI and serves
     // it; wcapp makes a URI for a wallet.
     (

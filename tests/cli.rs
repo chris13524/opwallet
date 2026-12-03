@@ -539,3 +539,85 @@ fn list_and_sessions_print_json() {
         serde_json::json!([])
     );
 }
+
+/// A one-route stand-in for GitHub's API: answers every request with
+/// `status` and `body`, and counts the requests.
+fn fake_github(status: u16, body: String) -> (String, std::sync::Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET /compare/"), "{request}");
+            assert!(request.contains("...main "), "{request}");
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, hits)
+}
+
+#[test]
+fn startup_offers_an_update_with_its_changelog_once() {
+    let env = Env::new();
+    let body = serde_json::json!({
+        "status": "ahead",
+        "ahead_by": 2,
+        "commits": [
+            { "sha": "1".repeat(40), "commit": { "message": "First new thing\n\ndetails" } },
+            { "sha": "2".repeat(40), "commit": { "message": "Second new thing" } },
+        ]
+    })
+    .to_string();
+    let (url, hits) = fake_github(200, body);
+    let with = [("OPWALLET_UPDATE_URL", url.as_str())];
+
+    let o = env.run_with(&["list"], &with);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("A newer opwallet is available (2 new commits on main)"), "{err}");
+    assert!(err.find("Second new thing").unwrap() < err.find("First new thing").unwrap());
+    assert!(!err.contains("details"), "subjects only: {err}");
+    assert!(
+        err.contains("cargo install --locked --git https://github.com/chris13524/opwallet"),
+        "{err}"
+    );
+
+    // Declined: not asked again for the same version, though still checked.
+    let o = env.run_with(&["list"], &with);
+    assert!(!stderr(&o).contains("A newer opwallet"), "{}", stderr(&o));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Turned off: not even checked.
+    let o = env.run_with(&["list"], &[with[0], ("OPWALLET_NO_UPDATE_CHECK", "1")]);
+    assert!(o.status.success());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn startup_says_nothing_when_up_to_date_or_unknown_to_github() {
+    let env = Env::new();
+    for (status, body) in [
+        (200, r#"{"status":"identical","ahead_by":0,"commits":[]}"#),
+        (200, r#"{"status":"behind","ahead_by":0,"behind_by":3,"commits":[]}"#),
+        (404, r#"{"message":"Not Found"}"#),
+    ] {
+        let (url, hits) = fake_github(status, body.to_string());
+        let o = env.run_with(&["list"], &[("OPWALLET_UPDATE_URL", url.as_str())]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(!stderr(&o).contains("newer"), "{}", stderr(&o));
+        assert!(!stderr(&o).contains("update check"), "{}", stderr(&o));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
