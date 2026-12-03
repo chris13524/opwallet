@@ -457,7 +457,7 @@ fn wcapp_does_what_opwallet_does_through_opwallet() {
 #[test]
 fn the_wallet_can_queue_a_send_for_the_cheapest_gas_of_the_day() {
     use common::chain::{self, GWEI, LATEST};
-    let (url, market) = chain::start(6 * GWEI, vec![(LATEST - 3_000, LATEST - 2_900, 6 * GWEI)]);
+    let (url, market) = chain::start(6 * GWEI, vec![(LATEST - 3_000, LATEST - 2_500, 6 * GWEI)]);
     let mut env = Env::new("gas-queue");
     env.chain = url.rsplit(':').next().unwrap().parse().unwrap();
     ok(&env.opwallet(&["create", "--name", "agent"]));
@@ -482,7 +482,7 @@ fn the_wallet_can_queue_a_send_for_the_cheapest_gas_of_the_day() {
     thread::sleep(Duration::from_secs(3));
     let _ = wallet.kill();
     let log = String::from_utf8_lossy(&wallet.wait_with_output().unwrap().stdout).into_owned();
-    assert!(log.contains("d = send at the day's lowest gas"), "{log}");
+    assert!(log.contains("d = send when gas is as low as the last day's low"), "{log}");
     assert!(log.contains(&format!("queued transaction {hash} for low gas")), "{log}");
     assert!(log.contains(&format!("gas queue: broadcast {hash}")), "{log}");
 }

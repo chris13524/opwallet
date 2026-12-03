@@ -162,16 +162,17 @@ An `eth_sendTransaction` prompt also takes `d` and `w`: instead of paying
 for the next few blocks, the transaction waits for the cheapest gas of the
 last day or week. opwallet reads the chain's base fee over that window
 (`eth_feeHistory`; a window too long to read whole is sampled, and the
-prompt's log line says so), takes the lowest, and signs once with a max fee
-12.5% above it (one block's worth of rise) plus a low tip. The dapp gets
+prompt's log line says so), takes its 5th percentile (a price gas was at or
+below for 5% of the window: about 70 minutes a day, or 8 hours a week), and
+signs once with a max fee 12.5% above it (one block's worth of rise) plus a low tip. The dapp gets
 the transaction's hash right away, but the transaction is only broadcast
 once the next block's base fee comes down that far, and again every five
 minutes while the price allows, in case a node dropped it. It stays in the
 **Gas queue** panel until mined, or until another transaction uses its
 nonce.
 
-The lowest price of a week can be a short dip that does not come back for
-days, so a `w` transaction can wait that long. Only the signed transaction
+A short dip below that is ignored, since it may not come back for days.
+Even so, a `w` transaction can wait days. Only the signed transaction
 is stored (`queue.json` in the state directory); broadcasting needs no
 1Password unlock. A queued transaction holds its account's nonce on that
 chain, so later transactions from the account go after it, and the prompt

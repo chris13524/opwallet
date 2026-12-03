@@ -675,10 +675,11 @@ pub fn describe_target(target: &queue::Target, wait: Wait, p: &Prepared) -> Stri
         String::new()
     };
     format!(
-        "lowest base fee of the last {}: {} gwei{sampled}; now {} gwei.\n\
+        "low base fee of the last {} (gas was this cheap {}% of the time): {} gwei{sampled}; now {} gwei.\n\
          Signed with max fee {} gwei, tip {} gwei; it is broadcast once the base fee is at or below {} gwei.",
         wait.label(),
-        queue::gwei(target.lowest_base_fee),
+        queue::LOW_PERCENTILE,
+        queue::gwei(target.low_base_fee),
         queue::gwei(target.current_base_fee),
         queue::gwei(p.max_fee()),
         queue::gwei(match p {

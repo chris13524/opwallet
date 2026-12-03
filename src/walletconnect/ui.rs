@@ -56,13 +56,15 @@ pub enum UiAction {
 pub enum SendChoice {
     Reject,
     Now,
-    /// Sign it for the lowest price of the last day/week and queue it.
+    /// Sign it for a low price of the last day/week and queue it.
     Wait(Wait),
 }
 
 /// Keys the send prompt takes besides yes and no.
-const SEND_KEYS: [(char, &str); 2] =
-    [('d', "send at the day's lowest gas"), ('w', "send at the week's lowest gas")];
+const SEND_KEYS: [(char, &str); 2] = [
+    ('d', "send when gas is as low as the last day's low"),
+    ('w', "send when gas is as low as the last week's low"),
+];
 
 fn send_choice(key: Option<char>) -> SendChoice {
     match key {

@@ -3,7 +3,10 @@
 //! Instead of paying whatever the next few blocks cost, a transaction can
 //! wait for the cheapest price of the last day or week. [`target`] reads the
 //! chain's base fee over that window (`eth_feeHistory`, sampled where the
-//! window is too long to read whole) and takes its lowest value; the
+//! window is too long to read whole) and takes a low point of it: the
+//! [`LOW_PERCENTILE`]th percentile, a price gas was at or below for that
+//! share of the window. The single lowest block can be a one-off dip
+//! that does not come back for days; this one recurs about as often. The
 //! transaction is signed once with a max fee one block's worth of base-fee
 //! rise (12.5%) above it plus a low tip, and kept in `queue.json`. [`tick`]
 //! broadcasts it whenever the next block's base fee comes down that far,
@@ -59,11 +62,25 @@ impl Wait {
     }
 }
 
+/// Percentile of the window's base fees a transaction waits for: gas was
+/// this cheap 5% of the time (about 70 minutes of a day, 8 hours of a week).
+pub const LOW_PERCENTILE: usize = 5;
+
+/// The `percentile`th percentile of `fees` (nearest rank). `None` if empty.
+pub fn percentile(mut fees: Vec<u128>, percentile: usize) -> Option<u128> {
+    if fees.is_empty() {
+        return None;
+    }
+    fees.sort_unstable();
+    let rank = (fees.len() * percentile).div_ceil(100).max(1);
+    Some(fees[rank - 1])
+}
+
 /// The price a transaction waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Lowest base fee seen in the window.
-    pub lowest_base_fee: u128,
+    /// The window's [`LOW_PERCENTILE`]th-percentile base fee.
+    pub low_base_fee: u128,
     pub priority_fee: u128,
     /// What the transaction is signed with.
     pub max_fee: u128,
@@ -74,9 +91,9 @@ pub struct Target {
     pub blocks_in_window: u64,
 }
 
-/// Max fee for a lowest base fee and a tip: room for one full block's rise.
-pub fn max_fee_for(lowest_base_fee: u128, priority_fee: u128) -> u128 {
-    lowest_base_fee + lowest_base_fee / 8 + priority_fee
+/// Max fee for a target base fee and a tip: room for one full block's rise.
+pub fn max_fee_for(base_fee: u128, priority_fee: u128) -> u128 {
+    base_fee + base_fee / 8 + priority_fee
 }
 
 /// Whether a transaction signed with these fees gets into the next block.
@@ -139,12 +156,12 @@ fn block_time(rpc: &RpcClient, chain: u64, latest: u64) -> Result<f64> {
     Ok((span as f64 / back as f64).max(0.05))
 }
 
-/// Work out the lowest price of the last `wait` on `chain`.
+/// Work out the low price of the last `wait` on `chain`.
 pub fn target(rpc: &RpcClient, chain: u64, wait: Wait) -> Result<Target> {
     let latest = call_quantity(rpc, chain, "eth_blockNumber", json!([]))? as u64;
     let window = (wait.seconds() as f64 / block_time(rpc, chain, latest)?) as u64;
     let plan = sample_plan(latest, window);
-    let mut lowest = u128::MAX;
+    let mut seen = Vec::new();
     let mut current = 0;
     let mut read = 0;
     for (i, &(newest, count)) in plan.iter().enumerate() {
@@ -155,14 +172,15 @@ pub fn target(rpc: &RpcClient, chain: u64, wait: Wait) -> Result<Target> {
         // The last entry is the block after `newest`, which only exists
         // for the newest call.
         let blocks = if i == 0 { &fees[..] } else { &fees[..fees.len().saturating_sub(1)] };
-        lowest = lowest.min(blocks.iter().copied().min().unwrap_or(u128::MAX));
+        seen.extend_from_slice(blocks);
         read += count;
     }
+    let low = percentile(seen, LOW_PERCENTILE).context("eth_feeHistory returned no blocks")?;
     let priority = low_tip(rpc, chain)?;
     Ok(Target {
-        lowest_base_fee: lowest,
+        low_base_fee: low,
         priority_fee: priority,
-        max_fee: max_fee_for(lowest, priority),
+        max_fee: max_fee_for(low, priority),
         current_base_fee: current,
         blocks_read: read,
         blocks_in_window: window.min(latest + 1),
@@ -588,6 +606,19 @@ mod tests {
         assert!(affordable(9_001_000_000, 1_000_000, 9_000_000_000));
         assert!(!affordable(9_001_000_000, 1_000_000, 9_000_000_001));
         assert!(!affordable(1, 0, u128::MAX), "no overflow");
+    }
+
+    #[test]
+    fn the_low_point_ignores_a_short_dip() {
+        assert_eq!(percentile(vec![], 5), None);
+        assert_eq!(percentile(vec![7], 5), Some(7));
+        // 100 blocks: 4 at 1, the rest climbing from 10; the 5th lowest is 10.
+        let mut fees: Vec<u128> = (10..106).collect();
+        fees.extend([1, 1, 1, 1]);
+        assert_eq!(percentile(fees.clone(), 5), Some(10));
+        fees.extend([1, 1]);
+        assert_eq!(percentile(fees, 5), Some(1), "6 of 102: now it counts");
+        assert_eq!(percentile((1..=1000).rev().collect(), 5), Some(50));
     }
 
     #[test]

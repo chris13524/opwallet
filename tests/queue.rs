@@ -1,4 +1,4 @@
-//! The gas queue end to end: `send-tx --cheapest` signs for the lowest base
+//! The gas queue end to end: `send-tx --cheapest` signs for a low base
 //! fee of the window and holds the transaction; `queue --watch` broadcasts
 //! it when the chain's base fee comes down, and settles it once mined.
 
@@ -101,14 +101,16 @@ fn gwei_str(v: &Value) -> u128 {
     v.as_str().unwrap().parse().unwrap()
 }
 
-/// A day's dip to 6 gwei and, further back, a week's dip to 3 gwei; the
-/// chain costs 20 gwei now.
+/// A day's dip to 6 gwei and, further back, a week's dip to 3 gwei, each
+/// long enough to be the window's 5th percentile; and a 1 gwei blip too
+/// short to be. The chain costs 20 gwei now.
 fn market() -> (String, std::sync::Arc<std::sync::Mutex<chain::State>>) {
     chain::start(
         20 * GWEI,
         vec![
-            (LATEST - 3_000, LATEST - 2_900, 6 * GWEI),
-            (LATEST - 30_000, LATEST - 29_800, 3 * GWEI),
+            (LATEST - 1_000, LATEST - 980, GWEI),
+            (LATEST - 3_000, LATEST - 2_500, 6 * GWEI),
+            (LATEST - 30_000, LATEST - 26_000, 3 * GWEI),
         ],
     )
 }
@@ -124,7 +126,12 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     // Cheapest of the day: signed for 6 gwei + one block's rise + tip, held.
     let out = env.send(&["--cheapest", "day"]);
     let day_hash = ok(&out);
-    assert!(err(&out).contains("lowest base fee of the last day: 6 gwei"), "{}", err(&out));
+    assert!(
+        err(&out)
+            .contains("low base fee of the last day (gas was this cheap 5% of the time): 6 gwei"),
+        "{}",
+        err(&out)
+    );
     assert!(err(&out).contains("now 20 gwei"), "{}", err(&out));
     assert!(err(&out).contains("queued"), "{}", err(&out));
     assert!(chain.lock().unwrap().sent.is_empty(), "broadcast at 20 gwei");
@@ -133,7 +140,12 @@ fn waits_for_the_cheapest_gas_of_the_window_then_sends() {
     // Cheapest of the week finds the older, deeper dip, and takes the next nonce.
     let out = env.send(&["--cheapest", "week"]);
     let week_hash = ok(&out);
-    assert!(err(&out).contains("lowest base fee of the last week: 3 gwei"), "{}", err(&out));
+    assert!(
+        err(&out)
+            .contains("low base fee of the last week (gas was this cheap 5% of the time): 3 gwei"),
+        "{}",
+        err(&out)
+    );
     assert!(err(&out).contains("sampled"), "a week is too long to read whole: {}", err(&out));
 
     let queued = env.queue();
