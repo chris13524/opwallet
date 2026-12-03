@@ -279,6 +279,40 @@ impl Queued {
     pub fn done(&self) -> bool {
         matches!(self.state, State::Mined { .. } | State::Replaced)
     }
+
+    /// The signed transaction, decoded.
+    fn envelope(&self) -> Result<alloy_consensus::TxEnvelope> {
+        use alloy_eips::eip2718::Decodable2718;
+        let raw =
+            alloy_primitives::hex::decode(&self.raw).context("queued transaction is not hex")?;
+        alloy_consensus::TxEnvelope::decode_2718(&mut raw.as_slice())
+            .context("queued transaction does not decode")
+    }
+
+    pub fn gas_limit(&self) -> Option<u64> {
+        use alloy_consensus::Transaction;
+        self.envelope().ok().map(|t| t.gas_limit())
+    }
+
+    /// The transaction as signed, to sign again with other fees.
+    pub fn unsigned(&self) -> Result<alloy_consensus::TxEip1559> {
+        match self.envelope()? {
+            alloy_consensus::TxEnvelope::Eip1559(t) => Ok(t.tx().clone()),
+            _ => bail!("queued transaction {} is not EIP-1559", self.hash),
+        }
+    }
+}
+
+/// Fees to send `q` in the next blocks instead of waiting: twice the next
+/// base fee plus the chain's suggested tip, and at least the 10% rise over
+/// both of `q`'s fees that nodes require to replace a transaction they hold.
+pub fn fees_now(rpc: &RpcClient, q: &Queued) -> Result<((u128, u128), u128)> {
+    let base = *base_fees(rpc, q.chain, 1, None)?.last().unwrap_or(&0);
+    let suggested = call_quantity(rpc, q.chain, "eth_maxPriorityFeePerGas", json!([])).unwrap_or(0);
+    let bump = |old: u128| old + old / 10 + 1;
+    let tip = suggested.max(MIN_TIP).max(bump(q.priority_fee));
+    let max_fee = (2 * base + tip).max(bump(q.max_fee));
+    Ok(((max_fee, tip), base))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -360,19 +394,51 @@ impl Queue {
 
     /// Remove a transaction by hash (or a unique prefix of it). Returns it.
     pub fn drop_item(&mut self, hash: &str) -> Result<Queued> {
+        let i = self.find(hash)?;
+        let item = self.file.items.remove(i);
+        self.save()?;
+        Ok(item)
+    }
+
+    /// Index of the one item whose hash starts with `hash`.
+    fn find(&self, hash: &str) -> Result<usize> {
         let hash = hash.trim().to_ascii_lowercase();
         let hits: Vec<usize> = (0..self.file.items.len())
             .filter(|&i| self.file.items[i].hash.to_ascii_lowercase().starts_with(&hash))
             .collect();
         match hits[..] {
-            [i] => {
-                let item = self.file.items.remove(i);
-                self.save()?;
-                Ok(item)
-            }
+            [i] => Ok(i),
             [] => bail!("no queued transaction {hash}"),
             _ => bail!("{hash} matches {} queued transactions; give more of it", hits.len()),
         }
+    }
+
+    /// The one item whose hash starts with `hash`.
+    pub fn get(&self, hash: &str) -> Result<Queued> {
+        Ok(self.file.items[self.find(hash)?].clone())
+    }
+
+    /// Record that the item `hash` was signed again with these fees and
+    /// broadcast as `raw`: it keeps its place, under its new hash.
+    pub fn replace_sent(
+        &mut self,
+        hash: &str,
+        raw: &[u8],
+        max_fee: u128,
+        tip: u128,
+    ) -> Result<Queued> {
+        let i = self.find(hash)?;
+        let q = &mut self.file.items[i];
+        q.hash = tx_hash(raw);
+        q.raw = alloy_primitives::hex::encode_prefixed(raw);
+        q.max_fee = max_fee;
+        q.priority_fee = tip;
+        q.state = State::Sent;
+        q.broadcasts += 1;
+        q.last_broadcast = Some(now());
+        let q = q.clone();
+        self.save()?;
+        Ok(q)
     }
 }
 
@@ -457,7 +523,7 @@ fn now() -> u64 {
 }
 
 /// Errors a node gives for a transaction it already has.
-fn already_known(e: &str) -> bool {
+pub(crate) fn already_known(e: &str) -> bool {
     let e = e.to_ascii_lowercase();
     e.contains("already known") || e.contains("known transaction") || e.contains("already imported")
 }
@@ -589,7 +655,12 @@ pub struct Update {
     pub events: Vec<Event>,
     pub items: Vec<Queued>,
     pub error: Option<String>,
+    /// USD per ETH, for pricing what is waiting, when known.
+    pub usd: Option<f64>,
 }
+
+/// How often the worker reads the ETH price again.
+const PRICE_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Tick the queue in `dir` every `interval`, and at once whenever the
 /// returned sender is poked, reporting each pass. Stops when either end of
@@ -603,11 +674,21 @@ pub fn spawn_worker(
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let (update_tx, update_rx) = mpsc::channel::<Update>();
     std::thread::spawn(move || {
+        let mut usd: Option<(f64, std::time::Instant)> = None;
         loop {
-            let update = match tick_dir(&dir, &rpc) {
-                Ok((events, items)) => Update { events, items, error: None },
+            let mut update = match tick_dir(&dir, &rpc) {
+                Ok((events, items)) => Update { events, items, ..Default::default() },
                 Err(e) => Update { error: Some(format!("{e:#}")), ..Default::default() },
             };
+            let priced =
+                update.items.iter().any(|q| !q.done() && super::price::pays_in_eth(q.chain));
+            if priced
+                && usd.is_none_or(|(_, at)| at.elapsed() >= PRICE_REFRESH)
+                && let Ok(p) = super::price::eth_usd(&rpc)
+            {
+                usd = Some((p, std::time::Instant::now()));
+            }
+            update.usd = usd.map(|(p, _)| p);
             if update_tx.send(update).is_err() {
                 return;
             }

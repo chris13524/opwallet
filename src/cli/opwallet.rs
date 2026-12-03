@@ -219,6 +219,12 @@ pub enum Commands {
         #[arg(long, value_name = "HASH", conflicts_with = "watch")]
         drop: Option<String>,
 
+        /// Stop waiting: sign a queued transaction (hash or unique prefix)
+        /// again at today's fees and send it now. It replaces the queued
+        /// one under a new hash.
+        #[arg(long, value_name = "HASH", conflicts_with_all = ["watch", "drop"])]
+        send_now: Option<String>,
+
         #[command(flatten)]
         chain: ChainArgs,
     },

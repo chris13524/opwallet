@@ -91,7 +91,10 @@ impl State {
                 self.next_base_fee
             ));
         }
-        if self.pool.contains_key(&(from, tx.nonce())) {
+        // A node replaces what it holds for a nonce only for 10% more.
+        if let Some((_, old_fee, old_tip)) = self.pool.get(&(from, tx.nonce()))
+            && (tx.max_fee_per_gas() < old_fee + old_fee / 10 || tip < old_tip + old_tip / 10)
+        {
             return Err("replacement transaction underpriced".into());
         }
         self.sent.push(raw.to_string());

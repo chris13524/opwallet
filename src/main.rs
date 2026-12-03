@@ -97,7 +97,11 @@ fn run(cli: Cli) -> Result<()> {
             let send = cheapest.map(Send::Cheapest).unwrap_or(Send::Now);
             transaction(&store, vault, &state_dir, &wallet.name, &tx, chain, send)
         }
-        Commands::Queue { output, watch, interval, drop, chain } => {
+        Commands::Queue { output, watch, interval, drop, send_now: Some(hash), chain } => {
+            let _ = (output, watch, interval, drop);
+            queue_send_now(&store, vault, &state_dir, &hash, chain)
+        }
+        Commands::Queue { output, watch, interval, drop, send_now: None, chain } => {
             queue_command(&state_dir, output, watch, interval, drop, chain)
         }
         Commands::Connect { name, uri, serve: args } => {
@@ -205,6 +209,31 @@ fn transaction(
     }
     let hash = rpc.call(tx.chain, "eth_sendRawTransaction", json!([raw]))?;
     println!("{}", hash.as_str().map(str::to_string).unwrap_or_else(|| hash.to_string()));
+    Ok(())
+}
+
+fn queue_send_now(
+    store: &OpCli,
+    vault: Option<&str>,
+    state_dir: &std::path::Path,
+    hash: &str,
+    chain: ChainArgs,
+) -> Result<()> {
+    let rpc = chain_rpc(chain)?;
+    let item = Queue::open(state_dir)?.get(hash)?;
+    let (fees, base) = queue::fees_now(&rpc, &item)?;
+    let usd = opwallet::walletconnect::price::pays_in_eth(item.chain)
+        .then(|| opwallet::walletconnect::price::eth_usd(&rpc).ok())
+        .flatten();
+    eprintln!("{}", eth::describe_send_now(&item, fees, base, usd));
+    let wallets = OpWallets::new(store, vault);
+    let wallet =
+        wallets.open_account(&Account { name: item.wallet.clone(), address: item.from })?;
+    let sent = eth::send_queued_now(state_dir, &rpc, &item, fees, &wallet);
+    drop(wallet);
+    let sent = sent?;
+    eprintln!("sent {} now as {}", item.hash, sent.hash);
+    println!("{}", sent.hash);
     Ok(())
 }
 

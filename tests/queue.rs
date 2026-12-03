@@ -340,3 +340,42 @@ fn an_early_broadcast_is_repeated_when_the_price_comes_down() {
     assert!(line.contains(&format!("{hash} on eip155:1 mined")), "{line}");
     assert!(watch.wait().unwrap().success());
 }
+
+/// Stop waiting: `queue --send-now` signs the queued transaction again at
+/// today's fees, the node replaces the one it held, and it is mined.
+#[test]
+fn a_queued_transaction_can_be_sent_now_at_todays_price() {
+    let (url, chain) = market();
+    let env = Env::new(&url);
+    ok(&env.run(&["create", "--name", "w"]));
+    let held = ok(&env.send(&["--cheapest", "week"]));
+    let reads = env.seed_reads();
+    let out = env.run(&["queue", "--send-now", &held[..12], "--rpc", &env.rpc]);
+    let now = ok(&out);
+    assert_ne!(now, held);
+    let note = err(&out);
+    // 21000 gas with 20% headroom at 20 gwei + 1 gwei tip; ETH at $3000.
+    assert!(note.contains("likely 0.0005292 ETH ($1.59)"), "{note}");
+    assert!(note.contains(&format!("The dapp was given {held}")), "{note}");
+    assert!(note.contains(&format!("sent {held} now as {now}")), "{note}");
+    assert_eq!(env.seed_reads(), reads + 1);
+
+    let c = chain.lock().unwrap();
+    assert!(c.mined.contains_key(&now), "mined at today's price");
+    assert!(!c.mined.contains_key(&held));
+    let tx = decode(c.sent.last().unwrap());
+    assert_eq!(tx.nonce(), 0, "the same nonce: it replaces the held one");
+    assert_eq!(tx.max_priority_fee_per_gas(), Some(GWEI));
+    assert_eq!(tx.max_fee_per_gas(), 2 * 20 * GWEI + GWEI);
+    drop(c);
+    let queued = env.queue();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["hash"], now.as_str());
+    assert_eq!(queued[0]["state"], "sent");
+    let out = env.run(&["queue", "--watch", "--interval", "1", "--rpc", &env.rpc]);
+    assert!(ok(&out).contains(&format!("{now} on eip155:1 mined")));
+
+    // Nothing left to send now.
+    let out = env.run(&["queue", "--send-now", &held[..12], "--rpc", &env.rpc]);
+    assert!(!out.status.success() && err(&out).contains("no queued transaction"), "{}", err(&out));
+}

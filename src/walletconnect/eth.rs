@@ -799,6 +799,54 @@ fn sign_prepared(
     with_wallet(ctx, account, |w| sign_transaction(p, w))
 }
 
+/// What sending queued `item` now at `fees` (max fee, tip) means, for the
+/// confirmation.
+pub fn describe_send_now(
+    item: &Queued,
+    fees: (u128, u128),
+    base_fee: u128,
+    usd: Option<f64>,
+) -> String {
+    let (max_fee, tip) = fees;
+    let usd = if price::pays_in_eth(item.chain) { usd } else { None };
+    let gas = item.gas_limit().unwrap_or(0);
+    format!(
+        "{}\n\nSign it again with max fee {} gwei, tip {} gwei and send it now: likely {}, at \
+         most {}, instead of {} once gas comes down.\n\nThe dapp was given {}; the new \
+         transaction replaces it under a new hash.",
+        queue::describe(item),
+        queue::gwei(max_fee),
+        queue::gwei(tip),
+        price::cost(gas, (base_fee + tip).min(max_fee), usd),
+        price::cost(gas, max_fee, usd),
+        price::cost(gas, item.max_fee, usd),
+        item.hash,
+    )
+}
+
+/// Sign queued `item` again with `fees` (max fee, tip), broadcast it, and
+/// record it in the queue in `dir` under its new hash.
+pub fn send_queued_now(
+    dir: &std::path::Path,
+    rpc: &RpcClient,
+    item: &Queued,
+    fees: (u128, u128),
+    wallet: &Wallet,
+) -> Result<Queued> {
+    if wallet.address() != item.from {
+        bail!("1Password item {:?} no longer derives {}", item.wallet, item.from);
+    }
+    let mut tx = item.unsigned()?;
+    (tx.max_fee_per_gas, tx.max_priority_fee_per_gas) = fees;
+    let raw = sign_transaction(Prepared::Eip1559(tx), wallet)?;
+    match rpc.call(item.chain, "eth_sendRawTransaction", json!([hex::encode_prefixed(&raw)])) {
+        Ok(_) => {}
+        Err(e) if queue::already_known(&format!("{e:#}")) => {}
+        Err(e) => return Err(e.context("the node refused it; the queued transaction is unchanged")),
+    }
+    Queue::open(dir)?.replace_sent(&item.hash, &raw, fees.0, fees.1)
+}
+
 /// The prices a send can wait for, read before the prompt so it can show
 /// what each choice costs. Anything that cannot be read is left out.
 pub struct GasOptions {

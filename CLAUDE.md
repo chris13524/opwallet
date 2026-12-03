@@ -56,6 +56,10 @@
   settle;
   chain calls made without holding the lock) and the dashboard's worker
   thread. Queued nonces feed `prepare_transaction`'s `nonce_floor`.
+  "Send now" (`s` in the panel, `queue --send-now`) re-signs the stored
+  transaction at `fees_now` (≥10% over the held one, as nodes require for a
+  replacement) via `eth::send_queued_now`; `Queue::replace_sent` keeps the
+  item under its new hash. Prices in dollars come from `price.rs`.
   `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market
   and a nonce-ordered pool) cover it end to end.
 - `src/update.rs` + `build.rs`: startup update check. `build.rs` records

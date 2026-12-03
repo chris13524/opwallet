@@ -188,6 +188,15 @@ cannot be called back: `opwallet queue --drop HASH` only stops opwallet
 from rebroadcasting it, and nodes that hold it may still mine it. To
 cancel, replace its nonce with another transaction paying more.
 
+The **Gas queue** panel shows, for each waiting transaction, the base fee
+now and what it would cost to send at it, next to the price it waits for
+and its cost (in dollars on chains that pay gas in ETH). `s` sends one now
+instead (click a row first to pick which): opwallet asks with the new
+cost, signs the same transaction again at today's fees (1Password
+unlocks) and broadcasts it; it replaces the waiting one under a new hash,
+so the dapp's copy of the old hash will not be mined.
+`opwallet queue --send-now HASH` does the same without a prompt.
+
 ### Simulating with Tenderly
 
 Transaction approvals include a link on the bottom row of the dialog that

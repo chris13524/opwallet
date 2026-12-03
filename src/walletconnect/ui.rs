@@ -30,7 +30,7 @@ use ratatui::{
 };
 
 /// What the user asked for during an idle tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     Idle,
     /// Leave; saved sessions resume on the next run.
@@ -49,6 +49,9 @@ pub enum UiAction {
     NewWallet,
     /// Restore a lost relay connection.
     Reconnect,
+    /// Sign the queued transaction with this hash again at today's fees
+    /// and send it now.
+    SendQueuedNow(String),
 }
 
 /// The answer to a transaction send prompt.
@@ -134,7 +137,7 @@ pub trait Ui {
     /// Remember a value the user may want to copy (transaction hash, ...).
     fn copyable(&mut self, label: &str, value: &str);
     /// The gas queue as it now stands.
-    fn queue(&mut self, _items: &[Queued]) {}
+    fn queue(&mut self, _items: &[Queued], _usd: Option<f64>) {}
     /// The relay connection was lost (`Some(reason)`) or restored (`None`).
     fn relay_down(&mut self, _reason: Option<&str>) {}
     /// Whether the user can ask for a reconnect ([`UiAction::Reconnect`]);
@@ -338,6 +341,10 @@ pub struct Dashboard {
     pub relay_down: Option<String>,
     /// The gas queue.
     pub queue: Vec<Queued>,
+    /// USD per ETH, to price what is waiting.
+    pub queue_usd: Option<f64>,
+    /// The queued transaction picked (by hash) for "send now".
+    pub queue_pick: Option<String>,
     wallet_offset: usize,
     status: String,
     log: VecDeque<(Level, String, String)>,
@@ -654,12 +661,57 @@ impl Dashboard {
         frame.render_widget(log, log_area);
     }
 
-    fn render_queue(&self, frame: &mut Frame, area: Rect) {
-        let visible = area.height.saturating_sub(2) as usize;
-        // Unfinished first, newest first within each.
+    /// Queue rows in display order: unfinished first, newest first within each.
+    fn queue_order(&self) -> Vec<&Queued> {
         let mut rows: Vec<&Queued> = self.queue.iter().collect();
         rows.sort_by_key(|q| (q.done(), std::cmp::Reverse(q.created)));
-        let items: Vec<ListItem> = rows
+        rows
+    }
+
+    /// The transaction "send now" acts on: the picked one while it waits,
+    /// otherwise the first waiting row.
+    pub fn queue_target(&self) -> Option<String> {
+        let waiting: Vec<&Queued> = self.queue_order().into_iter().filter(|q| !q.done()).collect();
+        self.queue_pick
+            .as_ref()
+            .and_then(|h| waiting.iter().find(|q| &q.hash == h))
+            .or(waiting.first())
+            .map(|q| q.hash.clone())
+    }
+
+    /// Queued transaction (hash) under a mouse click, if any.
+    pub fn queue_at(&self, area: Rect, column: u16, row: u16) -> Option<String> {
+        let (_, panel) = self.layout_with_queue(area);
+        if panel.height == 0 || !Self::inside(panel, column, row) {
+            return None;
+        }
+        self.queue_order().get((row - panel.y - 1) as usize).map(|q| q.hash.clone())
+    }
+
+    /// What a waiting transaction costs now and what it waits for.
+    fn queue_price(&self, q: &Queued) -> String {
+        let target = q.max_fee.saturating_sub(q.priority_fee);
+        let usd = if super::price::pays_in_eth(q.chain) { self.queue_usd } else { None };
+        let cost = |per_gas: u128| match q.gas_limit() {
+            Some(gas) => format!(" ({})", super::price::cost_short(gas, per_gas, usd)),
+            None => String::new(),
+        };
+        let wants = format!("sends at ≤ {} gwei{}", queue::gwei(target), cost(q.max_fee));
+        match q.seen_base_fee {
+            Some(f) => format!(
+                "now {} gwei{} → {wants}",
+                queue::gwei(f),
+                cost(f.saturating_add(q.priority_fee))
+            ),
+            None => wants,
+        }
+    }
+
+    fn render_queue(&self, frame: &mut Frame, area: Rect) {
+        let visible = area.height.saturating_sub(2) as usize;
+        let target = self.queue_target();
+        let items: Vec<ListItem> = self
+            .queue_order()
             .iter()
             .take(visible)
             .map(|q| {
@@ -680,19 +732,11 @@ impl Dashboard {
                         ("✗", "replaced".to_string(), Style::default().fg(Color::Red))
                     }
                 };
-                let price = match q.seen_base_fee {
-                    Some(f) if !q.done() => format!(
-                        "gas {} → sends at ≤ {} gwei",
-                        queue::gwei(f),
-                        queue::gwei(q.max_fee.saturating_sub(q.priority_fee))
-                    ),
-                    _ if !q.done() => format!(
-                        "sends at ≤ {} gwei",
-                        queue::gwei(q.max_fee.saturating_sub(q.priority_fee))
-                    ),
-                    _ => String::new(),
-                };
+                let price = if q.done() { String::new() } else { self.queue_price(q) };
+                let picked = target.as_ref() == Some(&q.hash)
+                    && self.queue.iter().filter(|q| !q.done()).count() > 1;
                 ListItem::new(Line::from(vec![
+                    Span::raw(if picked { "▶" } else { " " }),
                     Span::styled(format!("{mark} {state:<14}"), style),
                     Span::raw(format!(
                         " eip155:{} {} #{} → {} {} ETH  ",
@@ -713,7 +757,14 @@ impl Dashboard {
                 .borders(Borders::ALL)
                 .title(format!(" Gas queue ({waiting} waiting) "))
                 .title_bottom(
-                    Line::from(" opwallet queue --drop HASH removes one ").right_aligned(),
+                    Line::from(if waiting > 1 {
+                        " s send now (click one to pick) · opwallet queue --drop HASH removes one "
+                    } else if waiting == 1 {
+                        " s send now · opwallet queue --drop HASH removes one "
+                    } else {
+                        " opwallet queue --drop HASH removes one "
+                    })
+                    .right_aligned(),
                 ),
         );
         frame.render_widget(list, area);
@@ -1140,9 +1191,10 @@ impl Ui for Tui {
         let _ = self.draw();
     }
 
-    fn queue(&mut self, items: &[Queued]) {
-        if self.dashboard.queue != items {
+    fn queue(&mut self, items: &[Queued], usd: Option<f64>) {
+        if self.dashboard.queue != items || self.dashboard.queue_usd != usd {
             self.dashboard.queue = items.to_vec();
+            self.dashboard.queue_usd = usd;
             let _ = self.draw();
         }
     }
@@ -1258,6 +1310,11 @@ impl Ui for Tui {
                     KeyCode::Char('e') => action = UiAction::EditWallets,
                     KeyCode::Char('g') => action = UiAction::NewWallet,
                     KeyCode::Char('r') => action = UiAction::Reconnect,
+                    KeyCode::Char('s') => {
+                        if let Some(hash) = self.dashboard.queue_target() {
+                            action = UiAction::SendQueuedNow(hash);
+                        }
+                    }
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Right | KeyCode::Left => {
                         let n = self.dashboard.sessions.len();
                         if n > 0 {
@@ -1286,6 +1343,8 @@ impl Ui for Tui {
                             action = UiAction::SwitchAccount(idx);
                         } else if let Some(idx) = self.dashboard.session_at(area, m.column, m.row) {
                             action = UiAction::SelectSession(idx);
+                        } else if let Some(hash) = self.dashboard.queue_at(area, m.column, m.row) {
+                            self.dashboard.queue_pick = Some(hash);
                         }
                     }
                     MouseEventKind::ScrollUp => {
@@ -1661,7 +1720,7 @@ mod tests {
         d.queue = vec![item(3, State::Mined { block: 77, success: true }), item(4, State::Waiting)];
         let text = draw(&d);
         assert!(text.contains("Gas queue (1 waiting)"), "{text}");
-        assert!(text.contains("gas 14 → sends at ≤ 9 gwei"), "{text}");
+        assert!(text.contains("now 14 gwei → sends at ≤ 9 gwei"), "{text}");
         assert!(text.contains("mined #77"), "{text}");
         assert!(text.find("waiting").unwrap() < text.find("mined #77").unwrap(), "{text}");
         assert!(text.contains("0.1 ETH"), "{text}");
@@ -1669,6 +1728,77 @@ mod tests {
         let (_, _, after, _, _) = d.layout(area);
         assert_eq!(after.y, before.y + 4);
         assert_eq!(d.wallet_at(area, after.x + 2, after.y + 1), Some(0));
+    }
+
+    #[test]
+    fn the_gas_queue_prices_what_waits_and_picks_what_to_send_now() {
+        use alloy_consensus::{SignableTransaction, TxEip1559};
+        use alloy_eips::eip2718::Encodable2718;
+        let raw = |nonce: u64| {
+            let tx = TxEip1559 { chain_id: 1, nonce, gas_limit: 21_000, ..Default::default() };
+            let sig = alloy_primitives::Signature::new(
+                alloy_primitives::U256::from(1),
+                alloy_primitives::U256::from(1),
+                false,
+            );
+            alloy_primitives::hex::encode_prefixed(
+                alloy_consensus::TxEnvelope::Eip1559(tx.into_signed(sig)).encoded_2718(),
+            )
+        };
+        let item = |nonce: u64, state: State| Queued {
+            hash: format!("0x{nonce:064x}"),
+            chain: 1,
+            from: alloy_primitives::Address::repeat_byte(1),
+            wallet: "main".into(),
+            nonce,
+            raw: raw(nonce),
+            to: "0xabc".into(),
+            value: alloy_primitives::U256::ZERO,
+            max_fee: 3_000_000_000,
+            priority_fee: 100_000_000,
+            wait: Wait::Week,
+            created: nonce,
+            state,
+            broadcasts: 1,
+            last_broadcast: None,
+            seen_base_fee: Some(19_900_000_000),
+            done_at: None,
+        };
+        let mut d = Dashboard { relay: "wss://relay.example".into(), ..Default::default() };
+        d.queue = vec![
+            item(1, State::Waiting),
+            item(2, State::Waiting),
+            item(0, State::Mined { block: 5, success: true }),
+        ];
+        d.queue_usd = Some(3000.0);
+        let area = Rect::new(0, 0, 180, 40);
+        let draw = |d: &Dashboard| {
+            let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
+            terminal.draw(|f| d.render(f)).unwrap();
+            format!("{}", terminal.backend())
+        };
+        let text = draw(&d);
+        // Now: 21000 gas at 19.9 + 0.1 gwei; waiting for: at most 3 gwei.
+        assert!(text.contains("now 19.9 gwei ($1.26) → sends at ≤ 2.9 gwei ($0.19)"), "{text}");
+        assert!(text.contains("s send now (click one to pick)"), "{text}");
+        // The newest waiting one by default; a click picks another; a
+        // finished one cannot be picked.
+        assert_eq!(d.queue_target(), Some(format!("0x{:064x}", 2)));
+        let (_, panel) = d.layout_with_queue(area);
+        let hash = d.queue_at(area, panel.x + 3, panel.y + 2).unwrap();
+        assert_eq!(hash, format!("0x{:064x}", 1));
+        d.queue_pick = Some(hash.clone());
+        assert_eq!(d.queue_target(), Some(hash));
+        assert!(draw(&d).contains("▶⏳"), "{}", draw(&d));
+        d.queue_pick = Some(format!("0x{:064x}", 0));
+        assert_eq!(d.queue_target(), Some(format!("0x{:064x}", 2)));
+        // Without a price: ETH, and none at all for a chain paying in another token.
+        d.queue_usd = None;
+        assert!(draw(&d).contains("(0.00042 ETH)"), "{}", draw(&d));
+        d.queue = vec![Queued { chain: 137, ..item(1, State::Waiting) }];
+        d.queue_usd = Some(3000.0);
+        assert!(!draw(&d).contains('$'), "{}", draw(&d));
+        assert!(draw(&d).contains(" s send now · "), "{}", draw(&d));
     }
 
     #[test]

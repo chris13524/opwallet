@@ -60,6 +60,16 @@ pub fn format_usd(usd: f64) -> String {
     if usd > 0.0 && usd < 0.01 { "<$0.01".to_string() } else { format!("${usd:.2}") }
 }
 
+/// What `gas` units at `per_gas` wei cost, briefly: dollars when known,
+/// otherwise ETH.
+pub fn cost_short(gas: u64, per_gas: u128, usd: Option<f64>) -> String {
+    let eth = gas as f64 * per_gas as f64 / 1e18;
+    match usd {
+        Some(price) => format_usd(eth * price),
+        None => format!("{} ETH", format!("{eth:.6}").trim_end_matches('0').trim_end_matches('.')),
+    }
+}
+
 /// What `gas` units at `per_gas` wei cost: ETH, and dollars when known.
 pub fn cost(gas: u64, per_gas: u128, usd: Option<f64>) -> String {
     let eth = gas as f64 * per_gas as f64 / 1e18;

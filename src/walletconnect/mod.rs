@@ -621,9 +621,48 @@ impl Service<'_> {
                 self.queue_error = update.error.clone();
             }
             if update.error.is_none() {
-                self.ui.queue(&update.items);
+                self.ui.queue(&update.items, update.usd);
             }
         }
+    }
+
+    /// Sign a queued transaction again at today's fees and send it now.
+    fn send_queued_now(&mut self, hash: &str) -> Result<()> {
+        let dir = self.store.dir().to_path_buf();
+        let item = queue::Queue::open(&dir)?.get(hash)?;
+        let rpc = &self.rpc;
+        let (fees, base, usd) = ui::run_busy(self.ui, "Reading today's gas price", || {
+            let usd = price::pays_in_eth(item.chain).then(|| price::eth_usd(rpc).ok()).flatten();
+            queue::fees_now(rpc, &item).map(|(fees, base)| (fees, base, usd))
+        })?;
+        let body = eth::describe_send_now(&item, fees, base, usd);
+        if !self
+            .ui
+            .confirm(&format!("Send the queued transaction from {} now", item.wallet), &body)?
+        {
+            return Ok(());
+        }
+        let account = Account { name: item.wallet.clone(), address: item.from };
+        let opener: &(dyn Opener + Sync) = self.wallets;
+        let wallet = ui::run_busy(
+            self.ui,
+            &format!("Waiting for 1Password to unlock {:?}", item.wallet),
+            || opener.open_account(&account),
+        )?;
+        let sent = ui::run_busy(self.ui, "Broadcasting transaction", || {
+            eth::send_queued_now(&dir, rpc, &item, fees, &wallet)
+        });
+        drop(wallet);
+        let sent = sent?;
+        self.ui.log(&format!(
+            "sent {} now as {} (max fee {} gwei)",
+            item.hash,
+            sent.hash,
+            queue::gwei(sent.max_fee)
+        ));
+        self.ui.copyable(&format!("tx hash on eip155:{}", sent.chain), &sent.hash);
+        let _ = self.queue_wake.send(());
+        Ok(())
     }
 
     /// Record a lost relay connection and plan the next attempt.
@@ -686,6 +725,7 @@ impl Service<'_> {
                 self.reconnect();
                 Ok(())
             }
+            UiAction::SendQueuedNow(hash) => self.send_queued_now(&hash),
             UiAction::SwitchAccount(idx) => self.switch_account(idx),
             UiAction::SelectSession(idx) => {
                 self.selected = self.entries().get(idx).cloned();
