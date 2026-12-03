@@ -786,7 +786,8 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     };
 
     // cargo "installs" somewhere else: this copy is untouched.
-    let o = run("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n");
+    let o = run("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n\
+         echo \"$CARGO_BUILD_BUILD_DIR\" > \"$(dirname \"$0\")/build-dir\"\n");
     assert!(o.status.success(), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("was not replaced"), "{err}");
@@ -808,6 +809,8 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     );
     assert!(args[6].contains("opwallet-install-"), "a build directory of its own: {args:?}");
     assert!(!Path::new(args[6]).exists(), "removed afterwards");
+    let build_dir = fs::read_to_string(fake_bin.join("build-dir")).unwrap();
+    assert_eq!(build_dir.trim(), args[6], "a configured build.build-dir is not used");
 
     // cargo replaces it: updated, and the command stops there.
     std::thread::sleep(std::time::Duration::from_millis(1100));

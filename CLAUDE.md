@@ -57,7 +57,8 @@
   in `.crates2.json` of the install root the running binary sits in (a
   reused build keeps a stale one), and after installing checks the running
   binary was really replaced. Installs use `--force` and a fresh
-  `--target-dir` with no `RUSTC_WRAPPER`, since a shared target dir has
+  `--target-dir` (and `CARGO_BUILD_BUILD_DIR`, which `--target-dir` does
+  not move) with no `RUSTC_WRAPPER`, since a shared build dir has
   installed a stale build under a new commit's record; a record that
   disagrees with the built commit is reported as such. It
   compares that with GitHub's `main` (only at a

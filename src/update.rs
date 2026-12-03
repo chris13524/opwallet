@@ -218,15 +218,17 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
 
 /// Install the latest `main`, built from scratch: `--force` because cargo
 /// otherwise skips a commit it believes is installed, and a target
-/// directory of its own with no compiler wrapper because a shared one
-/// (`CARGO_TARGET_DIR`, `build.target-dir`, sccache) has handed back an
-/// earlier build under the new commit's name.
+/// and build directory of its own with no compiler wrapper because a
+/// shared one (`build.build-dir`, `CARGO_TARGET_DIR`, sccache) has handed
+/// back an earlier build under the new commit's name. `build.build-dir`
+/// is not moved by `--target-dir`, only by its environment variable.
 fn install() -> Result<()> {
     let target = std::env::temp_dir().join(format!("opwallet-install-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&target);
     let status = std::process::Command::new("cargo")
         .args(["install", "--locked", "--force", "--git", REPOSITORY, "--target-dir"])
         .arg(&target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
         .env_remove("RUSTC_WRAPPER")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .status()
