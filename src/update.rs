@@ -80,20 +80,19 @@ pub fn check(api: &str, built: &str) -> Result<Option<Update>> {
 }
 
 /// The commit `cargo install` recorded for `program`, when the running
-/// binary is the one it installed (it is in `$CARGO_HOME/bin`). That record
-/// is what `cargo install` itself compares against, so asking about it
-/// never offers an update cargo would refuse as already installed.
+/// binary is one it installed: cargo keeps `.crates2.json` in the install
+/// root, beside the `bin` directory it installs into (`$CARGO_HOME`, or
+/// `--root` / `install.root`). That record is what `cargo install` itself
+/// compares against, so asking about it never offers an update cargo would
+/// refuse as already installed.
 pub fn installed_commit(program: &str) -> Option<String> {
-    let home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")))?;
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    if exe.parent()? != home.join("bin").canonicalize().ok()? {
+    let bin = exe.parent()?;
+    if bin.file_name()? != "bin" {
         return None;
     }
-    let record: Value =
-        serde_json::from_str(&std::fs::read_to_string(home.join(".crates2.json")).ok()?).ok()?;
-    commit_in_record(&record, program)
+    let record = std::fs::read_to_string(bin.parent()?.join(".crates2.json")).ok()?;
+    commit_in_record(&serde_json::from_str(&record).ok()?, program)
 }
 
 /// Find `program` installed from this repository in a `.crates2.json`.
@@ -167,7 +166,20 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
         }
         return;
     }
+    let exe = std::env::current_exe().ok();
+    let stamp = |exe: &Option<std::path::PathBuf>| {
+        exe.as_ref().and_then(|e| std::fs::metadata(e).and_then(|m| m.modified()).ok())
+    };
+    let before = stamp(&exe);
     match install() {
+        Ok(()) if before.is_some() && stamp(&exe) == before => {
+            let at = exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default();
+            eprintln!(
+                "cargo finished, but the {program} you are running ({at}) was not replaced: \
+                 cargo installs somewhere else. Remove this copy, or put cargo's bin \
+                 directory first in PATH (`which -a {program}` lists them).\n"
+            );
+        }
         Ok(()) => {
             eprintln!("Updated. Run {program} again to use the new version.");
             std::process::exit(0);

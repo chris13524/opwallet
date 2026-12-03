@@ -642,7 +642,9 @@ fn startup_says_nothing_when_up_to_date_or_unknown_to_github() {
 #[test]
 fn update_check_asks_about_the_commit_cargo_installed() {
     let env = Env::new();
-    let cargo_home = env.dir.join("cargo-home");
+    // An install root of its own (`--root`, `install.root`), not CARGO_HOME:
+    // cargo keeps the record beside the `bin` it installs into.
+    let cargo_home = env.dir.join("install-root");
     fs::create_dir_all(cargo_home.join("bin")).unwrap();
     let exe = cargo_home.join("bin/opwallet");
     fs::copy(env!("CARGO_BIN_EXE_opwallet"), &exe).unwrap();
@@ -657,7 +659,7 @@ fn update_check_asks_about_the_commit_cargo_installed() {
         fake_github_paths(200, r#"{"status":"identical","ahead_by":0,"commits":[]}"#.into());
     let o = Command::new(&exe)
         .arg("list")
-        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_HOME", env.dir.join("elsewhere"))
         .env("OPWALLET_UPDATE_URL", &url)
         .env("OPWALLET_OP_BIN", Env::fake_op())
         .env("FAKE_OP_DIR", &env.dir)
@@ -678,4 +680,65 @@ fn update_check_asks_about_the_commit_cargo_installed() {
     assert!(o.status.success(), "{}", stderr(&o));
     let path = paths.lock().unwrap()[0].clone();
     assert!(!path.contains(&installed), "{path}");
+}
+
+/// After `cargo install` says it is done, the running binary must actually
+/// have been replaced; when cargo put it elsewhere, say so instead of
+/// claiming an update that the next run will offer again.
+#[cfg(unix)]
+#[test]
+fn update_says_when_cargo_did_not_replace_the_running_binary() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    let env = Env::new();
+    let root = env.dir.join("copy");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let exe = root.join("bin/opwallet");
+    fs::copy(env!("CARGO_BIN_EXE_opwallet"), &exe).unwrap();
+    let body = serde_json::json!({
+        "status": "ahead", "ahead_by": 1,
+        "commits": [{ "sha": "d".repeat(40), "commit": { "message": "A change" } }]
+    })
+    .to_string();
+    let fake_bin = env.dir.join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let run = |cargo_script: &str| {
+        let cargo = fake_bin.join("cargo");
+        fs::write(&cargo, cargo_script).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let (url, _) = fake_github(200, body.clone());
+        let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+        let mut child = Command::new(&exe)
+            .arg("list")
+            .env("PATH", path)
+            .env("OPWALLET_UPDATE_URL", &url)
+            .env("OPWALLET_OP_BIN", Env::fake_op())
+            .env("FAKE_OP_DIR", &env.dir)
+            .env("OPWALLET_STATE_DIR", env.dir.join("state"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // cargo "installs" somewhere else: this copy is untouched.
+    let o = run("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("was not replaced"), "{err}");
+    assert!(err.contains(&exe.display().to_string()), "{err}");
+    assert!(!err.contains("Updated."), "{err}");
+    assert!(stdout(&o).contains("No Crypto Wallet items"), "carries on: {}", stdout(&o));
+    let args = fs::read_to_string(fake_bin.join("args")).unwrap();
+    assert_eq!(args.trim(), "install --locked --git https://github.com/chris13524/opwallet");
+
+    // cargo replaces it: updated, and the command stops there.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let script = format!("#!/bin/sh\ntouch '{}'\n", exe.display());
+    let o = run(&script);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("Updated. Run opwallet again"), "{}", stderr(&o));
+    assert!(stdout(&o).is_empty(), "{}", stdout(&o));
 }
