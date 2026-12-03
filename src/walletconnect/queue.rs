@@ -35,6 +35,8 @@ const VERSION: u32 = 0;
 const MAX_HISTORY_CALLS: u64 = 48;
 /// Blocks per `eth_feeHistory` call (the common node limit).
 const HISTORY_CHUNK: u64 = 1024;
+/// `eth_feeHistory` calls in flight at once.
+const PARALLEL_HISTORY_CALLS: usize = 8;
 /// Rebroadcast a sent transaction this often while the price allows it.
 pub const REBROADCAST_SECS: u64 = 300;
 /// Rebroadcast interval while the price is still above the transaction's.
@@ -168,8 +170,24 @@ pub fn target(rpc: &RpcClient, chain: u64, wait: Wait) -> Result<Target> {
     let mut seen = Vec::new();
     let mut current = 0;
     let mut read = 0;
-    for (i, &(newest, count)) in plan.iter().enumerate() {
-        let fees = base_fees(rpc, chain, count, Some(newest))?;
+    // Read the samples a few at a time in parallel: a week is 48 calls.
+    let mut fetched: Vec<Result<Vec<u128>>> = Vec::with_capacity(plan.len());
+    for batch in plan.chunks(PARALLEL_HISTORY_CALLS) {
+        fetched.extend(std::thread::scope(|s| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&(newest, count)| s.spawn(move || base_fees(rpc, chain, count, Some(newest))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("fee history read panicked")))
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    for (i, (&(_, count), fees)) in plan.iter().zip(fetched).enumerate() {
+        let fees = fees?;
         if i == 0 {
             current = *fees.last().unwrap_or(&0);
         }
@@ -191,6 +209,11 @@ pub fn target(rpc: &RpcClient, chain: u64, wait: Wait) -> Result<Target> {
     })
 }
 
+/// The lowest tip offered: block builders have no reason to include a
+/// transaction that pays them nothing, and when the 10th percentile is zero
+/// (common on a quiet mainnet) a zero tip can wait forever.
+pub const MIN_TIP: u128 = 10_000_000; // 0.01 gwei
+
 /// A tip low-priority transactions get in with: the median over recent
 /// blocks of the 10th-percentile tip paid.
 fn low_tip(rpc: &RpcClient, chain: u64) -> Result<u128> {
@@ -200,7 +223,7 @@ fn low_tip(rpc: &RpcClient, chain: u64) -> Result<u128> {
         .map(|rows| rows.iter().filter_map(|r| quantity(&r[0])).collect())
         .unwrap_or_default();
     tips.sort_unstable();
-    Ok(tips.get(tips.len() / 2).copied().unwrap_or(0))
+    Ok(tips.get(tips.len() / 2).copied().unwrap_or(0).max(MIN_TIP))
 }
 
 /// Where a queued transaction stands.

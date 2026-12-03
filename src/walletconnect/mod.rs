@@ -10,6 +10,7 @@ pub mod auth;
 pub mod crypto;
 pub mod dapp;
 pub mod eth;
+pub mod price;
 pub mod queue;
 pub mod relay;
 pub mod session;
@@ -367,6 +368,10 @@ fn send(
     let envelope = crypto::encrypt(key, plaintext.as_bytes())?;
     relay.publish(topic, &envelope, ttl, tag)
 }
+
+/// How long a dapp that sets no `expiryTimestamp` waits for an answer: the
+/// WalletConnect sign client's default request expiry.
+const DAPP_PATIENCE_SECS: u64 = 300;
 
 struct Service<'a> {
     relay: Relay,
@@ -1390,6 +1395,8 @@ impl Service<'_> {
                 let req_method = request.get("method").and_then(Value::as_str).unwrap_or("");
                 let req_params = request.get("params").cloned().unwrap_or(Value::Null);
                 self.ui.log(&format!("request from {peer_name}: {req_method} on {chain}"));
+                let received = Instant::now();
+                let dapp_expiry = request.get("expiryTimestamp").and_then(Value::as_u64);
 
                 let reply = match chain.strip_prefix("eip155:").and_then(|n| n.parse::<u64>().ok())
                 {
@@ -1425,6 +1432,15 @@ impl Service<'_> {
                 let body = match &reply {
                     Ok(result) => {
                         self.ui.log(&format!("{req_method}: approved"));
+                        let waited = received.elapsed().as_secs();
+                        if dapp_expiry.is_none() && waited > DAPP_PATIENCE_SECS {
+                            self.ui.warn(&format!(
+                                "approved {} minutes after {peer_name} asked; dapps usually stop \
+                                 waiting after {} minutes, so it may not show the result",
+                                waited / 60,
+                                DAPP_PATIENCE_SECS / 60
+                            ));
+                        }
                         self.sessions[si].requests_approved += 1;
                         result_json(rpc.id, result.clone())
                     }
@@ -1436,6 +1452,9 @@ impl Service<'_> {
                 };
                 self.persist();
                 self.refresh();
+                // The prompt may have been open for a long time: reconnect
+                // first if the relay dropped meanwhile.
+                self.need_relay()?;
                 send(
                     &mut self.relay,
                     &topic,
