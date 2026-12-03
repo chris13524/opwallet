@@ -1007,7 +1007,7 @@ fn shows_walletconnect_verify_results_in_prompts() {
     // The Verify server's key, and the v1 record of a request sent from a
     // known scam page rather than the dapp.
     let verify_key = SigningKey::from_slice(&[0x42; 32]).unwrap();
-    let point = verify_key.verifying_key().to_encoded_point(false);
+    let point = verify_key.verifying_key().to_sec1_point(false);
     let dapp = KeyPair::generate().unwrap();
     let sign_req = request_json(
         1_700_000_000_000_010,

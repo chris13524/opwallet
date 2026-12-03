@@ -11,8 +11,8 @@ use alloy_primitives::{Address, B256, Signature, hex};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use anyhow::{Context, Result, anyhow, bail};
-use hmac::{Hmac, Mac};
-use k256::elliptic_curve::{PrimeField, sec1::ToEncodedPoint};
+use hmac::{Hmac, KeyInit, Mac};
+use k256::elliptic_curve::{PrimeField, sec1::ToSec1Point};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroizing;
@@ -214,7 +214,7 @@ impl ExtKey {
         } else {
             let secret = k256::SecretKey::from_slice(self.key.as_bytes())
                 .map_err(|_| anyhow!("invalid parent key"))?;
-            let point = secret.public_key().to_encoded_point(true);
+            let point = secret.public_key().to_sec1_point(true);
             data[..33].copy_from_slice(point.as_bytes());
         }
         data[33..].copy_from_slice(&index.to_be_bytes());

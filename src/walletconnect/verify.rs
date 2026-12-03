@@ -470,7 +470,7 @@ mod tests {
     }
 
     fn jwk(key: &SigningKey) -> Value {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         json!({ "publicKey": {
             "crv": "P-256", "ext": true, "key_ops": ["verify"], "kty": "EC",
             "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
