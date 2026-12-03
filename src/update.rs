@@ -27,7 +27,13 @@ const DECLINED_FILE: &str = "update-declined";
 
 /// The command that installs the latest `main`, both programs.
 pub fn install_command() -> String {
-    format!("cargo install --locked --git {REPOSITORY}")
+    format!("cargo install --locked --force --git {REPOSITORY}")
+}
+
+/// Whether two commit hashes (either possibly abbreviated) name the same commit.
+pub fn same_commit(a: &str, b: &str) -> bool {
+    let n = a.len().min(b.len());
+    n >= 7 && a[..n].eq_ignore_ascii_case(&b[..n])
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -140,29 +146,51 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
     if api.is_none() && !interactive {
         return;
     }
-    let Some(built) = installed_commit(program).or(BUILT_COMMIT.map(str::to_string)) else {
-        return;
+    let installed = installed_commit(program);
+    // cargo recorded one commit but the binary was built from another: it
+    // reused an earlier build (a shared target directory, a compiler cache).
+    // Updating the usual way would install the same stale build again.
+    let stale = match (&installed, BUILT_COMMIT) {
+        (Some(i), Some(b)) if !same_commit(i, b) => Some((i.clone(), b.to_string())),
+        _ => None,
     };
-    let update = match check(api.as_deref().unwrap_or(API), &built) {
-        Ok(Some(u)) => u,
-        Ok(None) => return,
-        Err(e) => {
-            eprintln!("note: update check skipped: {e:#}");
+    let (offer, latest) = if let Some((recorded, built)) = &stale {
+        let short = |c: &str| c.chars().take(7).collect::<String>();
+        (
+            format!(
+                "This {program} was built from {}, although cargo recorded installing {}: \
+                 cargo reused an earlier build.\nReinstall with a clean build:\n  {}\n",
+                short(built),
+                short(recorded),
+                install_command()
+            ),
+            format!("stale:{recorded}"),
+        )
+    } else {
+        let Some(built) = installed.or(BUILT_COMMIT.map(str::to_string)) else {
             return;
+        };
+        match check(api.as_deref().unwrap_or(API), &built) {
+            Ok(Some(u)) => (describe(program, &u), u.latest),
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("note: update check skipped: {e:#}");
+                return;
+            }
         }
     };
     let declined = state_dir.join(DECLINED_FILE);
-    if std::fs::read_to_string(&declined).is_ok_and(|s| s.trim() == update.latest) {
+    if std::fs::read_to_string(&declined).is_ok_and(|s| s.trim() == latest) {
         return;
     }
-    eprint!("{}Run it now? [y/N] ", describe(program, &update));
+    eprint!("{offer}Run it now? [y/N] ");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     let _ = std::io::stdin().lock().read_line(&mut answer);
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         eprintln!("Not asking again until there is a newer version.\n");
         if std::fs::create_dir_all(state_dir).is_ok() {
-            let _ = std::fs::write(&declined, &update.latest);
+            let _ = std::fs::write(&declined, &latest);
         }
         return;
     }
@@ -188,11 +216,23 @@ pub fn on_startup(program: &str, prefix: &str, state_dir: &Path) {
     }
 }
 
+/// Install the latest `main`, built from scratch: `--force` because cargo
+/// otherwise skips a commit it believes is installed, and a target
+/// directory of its own with no compiler wrapper because a shared one
+/// (`CARGO_TARGET_DIR`, `build.target-dir`, sccache) has handed back an
+/// earlier build under the new commit's name.
 fn install() -> Result<()> {
+    let target = std::env::temp_dir().join(format!("opwallet-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&target);
     let status = std::process::Command::new("cargo")
-        .args(["install", "--locked", "--git", REPOSITORY])
+        .args(["install", "--locked", "--force", "--git", REPOSITORY, "--target-dir"])
+        .arg(&target)
+        .env_remove("RUSTC_WRAPPER")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .status()
-        .context("could not run cargo")?;
+        .context("could not run cargo");
+    let _ = std::fs::remove_dir_all(&target);
+    let status = status?;
     if !status.success() {
         bail!("cargo install exited with {status}");
     }

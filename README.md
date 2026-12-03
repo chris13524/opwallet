@@ -56,7 +56,7 @@ signature from an interactive dashboard in your terminal.
 brew install 1password-cli        # macOS; see the docs for other platforms
 
 # 2. Install opwallet (and wcapp) straight from GitHub, no clone needed
-cargo install --locked --git https://github.com/chris13524/opwallet
+cargo install --locked --force --git https://github.com/chris13524/opwallet
 #    or, from a checkout: cargo install --locked --path .
 opwallet doctor                   # checks that op is installed and signed in
 

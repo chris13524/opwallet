@@ -603,7 +603,7 @@ fn startup_offers_an_update_with_its_changelog_once() {
     assert!(err.find("Second new thing").unwrap() < err.find("First new thing").unwrap());
     assert!(!err.contains("details"), "subjects only: {err}");
     assert!(
-        err.contains("cargo install --locked --git https://github.com/chris13524/opwallet"),
+        err.contains("cargo install --locked --force --git https://github.com/chris13524/opwallet"),
         "{err}"
     );
 
@@ -647,8 +647,12 @@ fn update_check_asks_about_the_commit_cargo_installed() {
     let cargo_home = env.dir.join("install-root");
     fs::create_dir_all(cargo_home.join("bin")).unwrap();
     let exe = cargo_home.join("bin/opwallet");
-    fs::copy(env!("CARGO_BIN_EXE_opwallet"), &exe).unwrap();
-    let installed = "c".repeat(40);
+    copy_exe(&exe);
+    // The record agrees with the build (a real install); a disagreement is
+    // a stale build, tested below.
+    // Abbreviated, so the record's commit is told apart from the build's.
+    let installed =
+        option_env!("OPWALLET_GIT_COMMIT").map(|c| c[..12].to_string()).unwrap_or("c".repeat(40));
     let record = serde_json::json!({ "installs": {
         "something-else 1.0.0 (git+https://github.com/example/other#aaaaaaa)": { "bins": ["opwallet"] },
         format!("opwallet 0.1.0 (git+https://github.com/chris13524/opwallet#{installed})"):
@@ -679,7 +683,65 @@ fn update_check_asks_about_the_commit_cargo_installed() {
     );
     assert!(o.status.success(), "{}", stderr(&o));
     let path = paths.lock().unwrap()[0].clone();
-    assert!(!path.contains(&installed), "{path}");
+    assert_ne!(path, format!("/compare/{installed}...main"));
+}
+
+/// Copy the opwallet binary to `exe`. Another test thread forking while the
+/// copy's write handle is open briefly holds it too, and running it then
+/// fails with "text file busy"; wait that out.
+fn copy_exe(exe: &Path) {
+    fs::copy(env!("CARGO_BIN_EXE_opwallet"), exe).unwrap();
+    for _ in 0..100 {
+        match Command::new(exe).arg("--help").output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            r => return drop(r.unwrap()),
+        }
+    }
+    panic!("{} stayed busy", exe.display());
+}
+
+/// cargo recorded installing one commit, but the binary was built from
+/// another: it reused an earlier build. Say so and offer a clean reinstall
+/// rather than an update that would install the same stale build again.
+#[test]
+fn a_build_cargo_reused_under_a_newer_commit_is_detected() {
+    let Some(built) = option_env!("OPWALLET_GIT_COMMIT") else { return };
+    let env = Env::new();
+    let root = env.dir.join("install-root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let exe = root.join("bin/opwallet");
+    copy_exe(&exe);
+    let recorded = if built.starts_with('e') { "f" } else { "e" }.repeat(40);
+    let record = serde_json::json!({ "installs": {
+        format!("opwallet 0.1.0 (git+https://github.com/chris13524/opwallet#{recorded})"):
+            { "bins": ["opwallet", "wcapp"] },
+    }});
+    fs::write(root.join(".crates2.json"), record.to_string()).unwrap();
+    let (url, _, paths) =
+        fake_github_paths(200, r#"{"status":"identical","ahead_by":0,"commits":[]}"#.into());
+    let run = || {
+        Command::new(&exe)
+            .arg("list")
+            .env("OPWALLET_UPDATE_URL", &url)
+            .env("OPWALLET_OP_BIN", Env::fake_op())
+            .env("FAKE_OP_DIR", &env.dir)
+            .env("OPWALLET_STATE_DIR", env.dir.join("state"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let o = run();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains(&format!("built from {}", &built[..7])), "{err}");
+    assert!(err.contains(&format!("cargo recorded installing {}", &recorded[..7])), "{err}");
+    assert!(err.contains("--force"), "{err}");
+    assert!(paths.lock().unwrap().is_empty(), "no update offered on top of a stale build");
+    // Declined: not asked again for the same record.
+    let o = run();
+    assert!(!stderr(&o).contains("reused"), "{}", stderr(&o));
 }
 
 /// After `cargo install` says it is done, the running binary must actually
@@ -693,7 +755,7 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     let root = env.dir.join("copy");
     fs::create_dir_all(root.join("bin")).unwrap();
     let exe = root.join("bin/opwallet");
-    fs::copy(env!("CARGO_BIN_EXE_opwallet"), &exe).unwrap();
+    copy_exe(&exe);
     let body = serde_json::json!({
         "status": "ahead", "ahead_by": 1,
         "commits": [{ "sha": "d".repeat(40), "commit": { "message": "A change" } }]
@@ -732,7 +794,20 @@ fn update_says_when_cargo_did_not_replace_the_running_binary() {
     assert!(!err.contains("Updated."), "{err}");
     assert!(stdout(&o).contains("No Crypto Wallet items"), "carries on: {}", stdout(&o));
     let args = fs::read_to_string(fake_bin.join("args")).unwrap();
-    assert_eq!(args.trim(), "install --locked --git https://github.com/chris13524/opwallet");
+    let args: Vec<&str> = args.split_whitespace().collect();
+    assert_eq!(
+        args[..6],
+        [
+            "install",
+            "--locked",
+            "--force",
+            "--git",
+            "https://github.com/chris13524/opwallet",
+            "--target-dir"
+        ]
+    );
+    assert!(args[6].contains("opwallet-install-"), "a build directory of its own: {args:?}");
+    assert!(!Path::new(args[6]).exists(), "removed afterwards");
 
     // cargo replaces it: updated, and the command stops there.
     std::thread::sleep(std::time::Duration::from_millis(1100));
