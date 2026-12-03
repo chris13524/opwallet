@@ -589,3 +589,46 @@ fn listings_work_offline_and_say_what_to_do_next() {
     let out = run(&[]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: wcapp"));
 }
+
+/// A wallet renamed in 1Password while a session uses it: the next request
+/// finds the item by its address, signs, and the session takes the new name.
+#[test]
+fn a_wallet_renamed_during_the_session_still_signs() {
+    let mut env = Env::new("rename");
+    env.chain = start_chain().0;
+    ok(&env.opwallet(&["create", "--name", "agent"]));
+    let uri = ok(&env.wcapp(&["connect", "--no-wait", "--chain", "1"]));
+    let mut wallet = env.serve(&uri, "y\ny\ny\n");
+    ok(&env.wcapp(&["doctor"])); // finishes the pairing
+
+    // Rename the item, as the 1Password app would.
+    let op = env.dir.join("op");
+    for entry in fs::read_dir(&op).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let mut item: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if item["title"] == "agent" {
+                item["title"] = json!("agent renamed");
+                fs::write(&path, item.to_string()).unwrap();
+            }
+        }
+    }
+
+    let sig = ok(&env.wcapp(&["sign", "-m", "after the rename"]));
+    assert!(sig.starts_with("0x"), "{sig}");
+    // Again, now straight to the item.
+    let sig = ok(&env.wcapp(&["sign", "-m", "and again"]));
+    assert!(sig.starts_with("0x"), "{sig}");
+    let saved: Value = serde_json::from_str(&ok(&env.opwallet(&["sessions", "--json"]))).unwrap();
+    assert_eq!(saved[0]["wallets"][0]["name"], "agent renamed", "{saved}");
+
+    ok(&env.wcapp(&["disconnect", "--all"]));
+    if wait_exit(&mut wallet, Duration::from_secs(20)).is_none() {
+        let _ = wallet.kill();
+        panic!("the wallet did not exit after the disconnect");
+    }
+    let out = wallet.wait_with_output().unwrap();
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(log.contains("\"agent\" is now called \"agent renamed\""), "{log}");
+}

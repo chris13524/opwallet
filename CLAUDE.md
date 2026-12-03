@@ -29,6 +29,10 @@
 - `src/wallet.rs`: in-crate BIP-39/BIP-32; do not swap in a mnemonic crate.
 - `src/onepassword.rs`: `op` CLI transport behind the `SecretStore` trait.
   Secrets go to `op` through a pipe only; listings fetch only the address field.
+  Sessions name wallets by item title; when a title is gone mid-session,
+  `OpWallets::open_account` (`src/main.rs`) finds the item by its address
+  field, opens it by ID, and the service renames the account
+  (`Opener::take_renames`).
 - `src/walletconnect/`: WalletConnect v2 (relay client, crypto, session
   negotiation, request handling in `eth.rs`, Sign-In with Ethereum for
   proposal `requests.authentication` in `auth.rs`, user interaction behind

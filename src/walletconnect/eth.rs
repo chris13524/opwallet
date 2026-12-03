@@ -32,6 +32,16 @@ pub struct Account {
 /// Opens a wallet's key material on demand (fetch, derive, verify).
 pub trait Opener {
     fn open(&self, name: &str) -> Result<Wallet>;
+    /// Open `account`'s wallet. A store that can find an item by its public
+    /// address overrides this, so an item renamed during a session is still
+    /// found; the new name is then reported by [`Opener::take_renames`].
+    fn open_account(&self, account: &Account) -> Result<Wallet> {
+        self.open(&account.name)
+    }
+    /// Items found under a new name since last asked: (address, new name).
+    fn take_renames(&self) -> Vec<(Address, String)> {
+        Vec::new()
+    }
 }
 
 impl<F: Fn(&str) -> Result<Wallet>> Opener for F {
@@ -331,12 +341,12 @@ fn with_wallet<T>(
     f: impl FnOnce(&Wallet) -> Result<T>,
 ) -> Result<T, RpcError> {
     let opener = ctx.opener;
-    let name = account.name.clone();
-    let wallet =
-        run_busy(ctx.ui, &format!("Waiting for 1Password to unlock {name:?}"), move || {
-            opener.open(&name)
-        })
-        .map_err(internal)?;
+    let wallet = run_busy(
+        ctx.ui,
+        &format!("Waiting for 1Password to unlock {:?}", account.name),
+        move || opener.open_account(account),
+    )
+    .map_err(internal)?;
     if wallet.address() != account.address {
         return Err(RpcError::internal(format!(
             "1Password item {:?} no longer derives {}",
@@ -839,10 +849,10 @@ fn transaction(
         let priced = prepared.with_target(&target);
         let plan = describe_target(&target, wait, &priced);
         let opener = ctx.opener;
-        let name = account.name.clone();
         let wallet =
-            run_busy(ctx.ui, &format!("Waiting for 1Password to unlock {name:?}"), move || {
-                opener.open(&name)
+            run_busy(ctx.ui, &format!("Waiting for 1Password to unlock {:?}", account.name), {
+                let account = &account;
+                move || opener.open_account(account)
             })
             .map_err(internal)?;
         if wallet.address() != account.address {

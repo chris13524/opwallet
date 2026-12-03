@@ -117,6 +117,11 @@ pub fn sort_wallets(wallets: &mut [WalletSummary]) {
     wallets.sort_by(|a, b| natural_cmp(&a.title, &b.title));
 }
 
+/// Whether an `op` error says the item does not exist (by that name or ID).
+pub fn is_missing_item(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("isn't an item")
+}
+
 /// Reference returned after creating an item.
 #[derive(Debug, Clone)]
 pub struct ItemRef {

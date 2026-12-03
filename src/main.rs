@@ -374,11 +374,60 @@ fn list(store: &dyn SecretStore, vault: Option<&str>, output: OutputArgs) -> Res
 struct OpWallets<'a> {
     store: &'a OpCli,
     vault: Option<&'a str>,
+    /// Items found under a new name: address → 1Password item ID, so later
+    /// opens skip the old name.
+    moved: std::sync::Mutex<std::collections::HashMap<Address, String>>,
+    /// New names not yet reported to the service.
+    renames: std::sync::Mutex<Vec<(Address, String)>>,
+}
+
+impl<'a> OpWallets<'a> {
+    fn new(store: &'a OpCli, vault: Option<&'a str>) -> Self {
+        Self { store, vault, moved: Default::default(), renames: Default::default() }
+    }
 }
 
 impl Opener for OpWallets<'_> {
     fn open(&self, name: &str) -> Result<Wallet> {
         load(self.store, self.vault, name).map(|(_, w)| w)
+    }
+
+    /// A session names its wallets by item title, which can change while it
+    /// runs. When the title is gone, find the item by its public address
+    /// field (a listing reads no seed) and open it by ID; the address check
+    /// in `load` still guards the key.
+    fn open_account(&self, account: &walletconnect::eth::Account) -> Result<Wallet> {
+        let moved =
+            self.moved.lock().unwrap_or_else(|e| e.into_inner()).get(&account.address).cloned();
+        let missing = match load(self.store, self.vault, moved.as_deref().unwrap_or(&account.name))
+        {
+            Ok((_, w)) => return Ok(w),
+            Err(e) if onepassword::is_missing_item(&e) => e,
+            Err(e) => return Err(e),
+        };
+        let found: Vec<WalletSummary> = self
+            .store
+            .list_wallets(self.vault)?
+            .into_iter()
+            .filter(|w| {
+                w.address.as_deref().and_then(|a| a.parse::<Address>().ok())
+                    == Some(account.address)
+            })
+            .collect();
+        let [item] = found.as_slice() else {
+            return Err(missing.context(match found.len() {
+                0 => format!("no 1Password item has the wallet address {}", account.address),
+                n => format!("{n} 1Password items have the wallet address {}", account.address),
+            }));
+        };
+        let (info, wallet) = load(self.store, self.vault, &item.id)?;
+        self.moved.lock().unwrap_or_else(|e| e.into_inner()).insert(account.address, info.id);
+        self.renames.lock().unwrap_or_else(|e| e.into_inner()).push((account.address, info.title));
+        Ok(wallet)
+    }
+
+    fn take_renames(&self) -> Vec<(Address, String)> {
+        std::mem::take(&mut *self.renames.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -440,7 +489,7 @@ fn serve(
     } else {
         Box::new(ui::Tui::new(&args.relay.relay_url)?)
     };
-    let wallets = OpWallets { store, vault };
+    let wallets = OpWallets::new(store, vault);
     let initial = match pair {
         None => None,
         Some((uri, names)) => {

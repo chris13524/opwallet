@@ -741,6 +741,17 @@ impl Service<'_> {
     }
 
     fn persist(&mut self) {
+        for (address, name) in self.wallets.take_renames() {
+            let mut old = None;
+            for account in self.sessions.iter_mut().flat_map(|s| s.accounts.iter_mut()) {
+                if account.address == address && account.name != name {
+                    old = Some(std::mem::replace(&mut account.name, name.clone()));
+                }
+            }
+            if let Some(old) = old {
+                self.ui.log(&format!("wallet {old:?} is now called {name:?} in 1Password"));
+            }
+        }
         let state = SavedState {
             version: 0,
             relay_key: Some(self.relay.client_key_hex().to_string()),
@@ -1313,11 +1324,10 @@ impl Service<'_> {
         let mut cacaos = Vec::new();
         for account in accounts {
             let opener: &(dyn Opener + Sync) = self.wallets;
-            let name = account.name.clone();
             let wallet = ui::run_busy(
                 self.ui,
                 &format!("Waiting for 1Password to unlock {:?}", account.name),
-                move || opener.open(&name),
+                move || opener.open_account(account),
             )?;
             if wallet.address() != account.address {
                 bail!("1Password item {:?} no longer derives {}", account.name, account.address);
