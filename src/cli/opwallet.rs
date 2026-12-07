@@ -86,6 +86,14 @@ pub struct ServeArgs {
     /// Skip WalletConnect Verify; prompts then show the dapp's claimed URL only.
     #[arg(long)]
     pub no_verify: bool,
+
+    /// WCP ID (WalletConnect Pay app ID) that payments are made under.
+    #[arg(long, default_value = crate::walletconnect::pay::DEFAULT_PAY_ID)]
+    pub pay_id: String,
+
+    /// WalletConnect Pay Gateway API.
+    #[arg(long, default_value = crate::walletconnect::pay::DEFAULT_PAY_URL, hide = true)]
+    pub pay_url: String,
 }
 
 /// Chain access for commands that build transactions locally.
@@ -237,6 +245,19 @@ pub enum Commands {
 
         /// WalletConnect pairing URI (wc:...), copied from the dapp. Prompts when omitted.
         uri: Option<String>,
+
+        #[command(flatten)]
+        serve: ServeArgs,
+    },
+
+    /// Pay a WalletConnect Pay payment link (https://pay.walletconnect.com/...).
+    Pay {
+        /// Wallet(s) to pay from; repeat for several. Prompts when omitted.
+        #[arg(long, short = 'n', value_delimiter = ',')]
+        name: Vec<String>,
+
+        /// The payment link, `wc:` URI carrying one, or payment ID. Prompts when omitted.
+        link: Option<String>,
 
         #[command(flatten)]
         serve: ServeArgs,

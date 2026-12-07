@@ -28,6 +28,9 @@ signature from an interactive dashboard in your terminal.
   signed for the cheapest gas of the last day or week, broadcast at once,
   and kept alive until it is mined: often a fraction of today's fee. See
   [Waiting for cheap gas](#waiting-for-cheap-gas).
+* **WalletConnect Pay.** Pay a merchant's WalletConnect Pay link or QR
+  code from any of your wallets. See
+  [Paying with WalletConnect Pay](#paying-with-walletconnect-pay).
 * **Interactive UI or CLI.** A full-screen dashboard for day-to-day use,
   plus plain commands for creating, listing, verifying and signing
   messages, typed data and transactions, for scripts and agents.
@@ -220,6 +223,33 @@ so the dapp's copy of the old hash will not be mined.
 `opwallet queue --send-now HASH` does the same without a prompt. `x`
 drops the picked one after asking (`opwallet queue --drop HASH`).
 
+### Paying with WalletConnect Pay
+
+Merchants using [WalletConnect Pay](https://docs.walletconnect.com/payments)
+show a payment link or QR code (`https://pay.walletconnect.com/...`). Paste
+it at `n` in the dashboard (where a `wc:` URI goes), or run `opwallet pay
+LINK`. opwallet asks WalletConnect Pay what the merchant accepts from the
+wallets you pick, on every EVM chain Pay supports (Ethereum, Optimism, BNB
+Chain, Polygon, Monad, Robinhood Chain, Arc, Base, Arbitrum and Celo), and
+lists each way to pay: the amount, token, network and wallet. If the
+merchant needs details from you (a name, say), opwallet asks for them, or
+opens the merchant's form in your browser when it can only be filled in
+there.
+
+Each signature or transaction the payment needs is approved like a dapp
+request, with the same prompt (titled with the merchant's name) and the
+same address checks; the prompt also says when the payment expires. Most
+payments are a single token authorization signature. Some first need a
+token approval transaction: if you stop after approving it, nothing is
+paid, but the approval stays on chain. opwallet then confirms the payment
+and waits for WalletConnect Pay's final answer, logging the transaction
+with its explorer link.
+
+Payments are made under opwallet's WCP ID (WalletConnect Pay's public app
+ID); `--pay-id` uses another. Like WalletConnect's own Pay SDKs, the client
+(yttrium) sends WalletConnect usage events naming the payment, but not your
+wallets.
+
 ### Simulating with Tenderly
 
 Transaction approvals include a link on the bottom row of the dialog that
@@ -308,6 +338,10 @@ opwallet connect --name "Main wallet" --name "Cold" "wc:7f6e...@2?relay-protocol
 opwallet sessions                     # list saved sessions
 opwallet disconnect uniswap           # end one (by number, dapp name/URL or topic)
 opwallet disconnect --all
+
+# WalletConnect Pay
+opwallet pay https://pay.walletconnect.com/pay_...   # pay a merchant's payment link
+opwallet pay --name "Main wallet" pay_...
 ```
 
 `create` refuses to reuse an existing item title, never prints the phrase

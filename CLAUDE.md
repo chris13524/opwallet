@@ -66,6 +66,14 @@
   writes HTML; capture it with a headless browser).
   `tests/queue.rs` and `tests/common/chain.rs` (a chain with a fee market
   and a nonce-ordered pool) cover it end to end.
+- `src/walletconnect/pay.rs`: WalletConnect Pay through yttrium's `pay`
+  client (git dependency, pinned rev; WCP ID as `App-Id`, no API key;
+  async, driven by a current-thread tokio runtime). `pay()` runs options →
+  pick → collect data → actions → confirm; each action goes through
+  `eth::handle` with `RequestContext { payment: true, verify: None, queue:
+  None }`. Entered by `opwallet pay` (no relay) or a pay link pasted where a
+  `wc:` URI goes (`Start::Pay` from `prepare_pairing`). `tests/pay.rs` runs
+  it against a stand-in Gateway (`--pay-url`).
 - `src/update.rs` + `build.rs`: startup update check. `build.rs` records
   the git commit, but the check prefers the commit `cargo install` recorded
   in `.crates2.json` of the install root the running binary sits in (a

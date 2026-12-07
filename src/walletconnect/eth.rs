@@ -115,8 +115,9 @@ pub struct RequestContext<'a> {
     pub rpc: &'a RpcClient,
     /// Tenderly project that simulation links open in.
     pub tenderly: Option<&'a TenderlyProject>,
-    /// Where the request came from per WalletConnect Verify, shown in prompts.
-    pub verify: Deferred<'a>,
+    /// Where the request came from per WalletConnect Verify, shown in
+    /// prompts; `None` for requests not from a dapp (WalletConnect Pay).
+    pub verify: Option<Deferred<'a>>,
     /// Unix time after which the dapp no longer waits for an answer
     /// (`request.expiryTimestamp`). Approving after it would act on a
     /// request whose sender has given up and may already have retried.
@@ -124,6 +125,9 @@ pub struct RequestContext<'a> {
     /// When the request arrived: a dapp that sets no expiry still gives up
     /// after [`DAPP_PATIENCE_SECS`], and the prompt says how long is left.
     pub asked: std::time::Instant,
+    /// A WalletConnect Pay payment rather than a dapp request: `expiry` is
+    /// when the payment expires, and no dapp is waiting on an answer.
+    pub payment: bool,
     /// The gas queue, offered for `eth_sendTransaction`. `None` hides it.
     pub queue: Option<QueueAccess<'a>>,
     pub ui: &'a mut dyn Ui,
@@ -153,10 +157,7 @@ fn patience_line(dapp: &str, expiry: Option<u64>, asked: std::time::Instant) -> 
         }
         None => DAPP_PATIENCE_SECS.saturating_sub(asked.elapsed().as_secs()),
     };
-    let minutes = |s: u64| match s.div_ceil(60) {
-        1 => "1 minute".to_string(),
-        m => format!("{m} minutes"),
-    };
+    let minutes = duration;
     if left > 0 {
         format!(
             "{dapp} waits about {} more for an answer; past that it no longer shows the result.",
@@ -168,6 +169,31 @@ fn patience_line(dapp: &str, expiry: Option<u64>, asked: std::time::Instant) -> 
              sends), but {dapp} will not show the result.",
             minutes(asked.elapsed().as_secs())
         )
+    }
+}
+
+/// "1 minute", "45 minutes", "3 hours", "2 days": `secs`, rounded up.
+fn duration(secs: u64) -> String {
+    let plural = |n: u64, unit: &str| {
+        if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
+    };
+    match secs.div_ceil(60) {
+        m if m <= 120 => plural(m, "minute"),
+        m if m <= 48 * 60 => plural(m.div_ceil(60), "hour"),
+        m => plural(m.div_ceil(24 * 60), "day"),
+    }
+}
+
+/// The prompt line for a WalletConnect Pay payment's deadline.
+fn payment_deadline_line(expiry: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if expiry > now {
+        format!("This payment expires in {}.", duration(expiry - now))
+    } else {
+        "This payment has expired.".to_string()
     }
 }
 
@@ -226,8 +252,17 @@ fn ask<T>(
     if expired(ctx.expiry) {
         return Err(expired_error());
     }
-    let body = format!("{}\n\n{body}", patience_line(ctx.dapp, ctx.expiry, ctx.asked));
-    let (title, body) = ctx.verify.decorate(ctx.ui, &format!("{}: {title}", ctx.dapp), &body);
+    let deadline = match (ctx.payment, ctx.expiry) {
+        (true, Some(e)) => payment_deadline_line(e),
+        (true, None) => String::new(),
+        (false, _) => patience_line(ctx.dapp, ctx.expiry, ctx.asked),
+    };
+    let body = if deadline.is_empty() { body.to_string() } else { format!("{deadline}\n\n{body}") };
+    let title = format!("{}: {title}", ctx.dapp);
+    let (title, body) = match ctx.verify.as_mut() {
+        Some(v) => v.decorate(ctx.ui, &title, &body),
+        None => (title, body),
+    };
     let answer = prompt(ctx.ui, &title, &body).map_err(internal)?;
     if approved(&answer) && expired(ctx.expiry) {
         ctx.ui.warn(&format!("{}: the request expired while waiting; not signing", ctx.dapp));
@@ -1109,6 +1144,11 @@ mod tests {
         // The dapp's own expiry wins over the default.
         let line = patience_line("Dapp", Some(unix + 3600), now - Duration::from_secs(600));
         assert!(line.contains("waits about 60 minutes more"), "{line}");
+        let line = patience_line("Dapp", Some(unix + 3 * 3600), now);
+        assert!(line.contains("waits about 3 hours more"), "{line}");
+        assert_eq!(payment_deadline_line(unix + 600), "This payment expires in 10 minutes.");
+        assert_eq!(payment_deadline_line(unix + 30 * 86400), "This payment expires in 30 days.");
+        assert_eq!(payment_deadline_line(unix - 1), "This payment has expired.");
     }
 
     #[test]

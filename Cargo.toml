@@ -46,6 +46,12 @@ crossterm = "0.29.0"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 qrcode = { version = "0.15", default-features = false }
+# WalletConnect Pay: yttrium is the Rust core of WalletConnect's Pay SDKs
+# (not published to crates.io), pinned to a reviewed commit.
+yttrium = { git = "https://github.com/reown-com/yttrium", rev = "a01825a22959e77de17b4cc6cd450596f50cdca7", default-features = false, features = ["pay"] }
+tokio = { version = "1", features = ["rt", "time"] }
+# yttrium leaves reqwest's TLS to the app: rustls, trusting the system's roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

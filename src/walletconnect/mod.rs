@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod dapp;
 pub mod eth;
 pub mod explorer;
+pub mod pay;
 pub mod price;
 pub mod queue;
 pub mod relay;
@@ -64,6 +65,8 @@ pub struct ServiceOptions {
     /// Return once no session and no pending pairing is left (plain mode).
     /// The dashboard keeps running until the user quits.
     pub exit_when_idle: bool,
+    /// How to reach WalletConnect Pay, for pasted payment links.
+    pub pay: pay::PayConfig,
 }
 
 pub fn default_metadata() -> Metadata {
@@ -111,6 +114,12 @@ pub struct PairRequest {
     pub accounts: Vec<Account>,
 }
 
+/// What a pasted link asks for: a dapp connection, or a payment.
+pub enum Start {
+    Pair(PairRequest),
+    Pay { link: String, accounts: Vec<Account> },
+}
+
 fn clean_uri(u: &str) -> String {
     u.trim().trim_matches(['"', '\'', '<', '>']).trim().to_string()
 }
@@ -122,11 +131,11 @@ pub fn prepare_pairing(
     wallets: &dyn Wallets,
     uri: Option<String>,
     names: &[String],
-) -> Result<Option<PairRequest>> {
+) -> Result<Option<Start>> {
     let uri = match uri.map(|u| clean_uri(&u)).filter(|u| !u.is_empty()) {
         Some(u) => u,
         None => match ui
-            .input("Paste the WalletConnect URI (wc:...)")?
+            .input("Paste the WalletConnect URI (wc:...) or WalletConnect Pay link")?
             .map(|u| clean_uri(&u))
             .filter(|u| !u.is_empty())
         {
@@ -134,15 +143,34 @@ pub fn prepare_pairing(
             None => return Ok(None),
         },
     };
+    // A payment link may arrive inside a wc: URI, so check it first.
+    if pay::is_pay_link(&uri) {
+        let accounts = choose_accounts(ui, wallets, names, "Select the wallet(s) to pay from")?;
+        return Ok((!accounts.is_empty()).then_some(Start::Pay { link: uri, accounts }));
+    }
     // Fail fast on a bad URI before anything touches 1Password.
     let pairing = uri::parse_pairing_uri(&uri)?;
     if pairing.relay_protocol != "irn" {
         bail!("unsupported relay protocol {:?}", pairing.relay_protocol);
     }
+    let accounts = choose_accounts(ui, wallets, names, "Select the wallet(s) to connect")?;
+    if accounts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Start::Pair(PairRequest { uri, accounts })))
+}
 
+/// The wallets named, or picked by the user when none are; logged with
+/// their addresses. Empty when cancelled.
+pub fn choose_accounts(
+    ui: &mut dyn Ui,
+    wallets: &dyn Wallets,
+    names: &[String],
+    title: &str,
+) -> Result<Vec<Account>> {
     // Addresses come from the public field; no seed is read until a signature is needed.
     let accounts = if names.is_empty() {
-        pick_wallets(ui, wallets, "Select the wallet(s) to connect", &[])?
+        pick_wallets(ui, wallets, title, &[])?
     } else {
         let mut looked_up = ui::run_busy(ui, "Looking up wallet addresses in 1Password", || {
             names.iter().map(|n| wallets.lookup(n)).collect::<Result<Vec<_>>>()
@@ -150,13 +178,10 @@ pub fn prepare_pairing(
         looked_up.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         looked_up
     };
-    if accounts.is_empty() {
-        return Ok(None);
-    }
     for a in &accounts {
         ui.log(&format!("wallet {:?}: {}", a.name, a.address));
     }
-    Ok(Some(PairRequest { uri, accounts }))
+    Ok(accounts)
 }
 
 /// Let the user tick wallets, starting from `current`. Empty when cancelled.
@@ -381,6 +406,7 @@ struct Service<'a> {
     wallets: &'a dyn Wallets,
     rpc: RpcClient,
     tenderly: Option<tenderly::TenderlyProject>,
+    pay: pay::PayConfig,
     verifier: verify::Verifier,
     ui: &'a mut dyn Ui,
     exit_when_idle: bool,
@@ -422,7 +448,7 @@ fn reconnect_plan(on_demand: bool, failures: u32) -> Option<Duration> {
 pub fn run(
     opts: ServiceOptions,
     store: SessionStore,
-    initial: Option<PairRequest>,
+    initial: Option<Start>,
     wallets: &dyn Wallets,
     ui: &mut dyn Ui,
 ) -> Result<()> {
@@ -478,6 +504,7 @@ pub fn run(
         wallets,
         rpc,
         tenderly: opts.tenderly,
+        pay: opts.pay,
         verifier: verify::Verifier::new(opts.verify_server),
         ui,
         exit_when_idle: opts.exit_when_idle,
@@ -487,8 +514,8 @@ pub fn run(
         queue_error: None,
     };
     svc.resume()?;
-    if let Some(req) = initial {
-        svc.pair(req)?;
+    if let Some(start) = initial {
+        svc.start(start)?;
     }
     svc.idle_status();
     svc.serve()
@@ -751,12 +778,10 @@ impl Service<'_> {
                 self.refresh();
                 Ok(())
             }
-            UiAction::NewConnection => {
-                if let Some(req) = prepare_pairing(self.ui, self.wallets, None, &[])? {
-                    self.pair(req)?;
-                }
-                Ok(())
-            }
+            UiAction::NewConnection => match prepare_pairing(self.ui, self.wallets, None, &[])? {
+                Some(start) => self.start(start),
+                None => Ok(()),
+            },
             UiAction::Disconnect => self.disconnect_selected(),
             UiAction::EditWallets => self.edit_wallets(),
             UiAction::NewWallet => self.new_wallet(),
@@ -827,6 +852,27 @@ impl Service<'_> {
     }
 
     /// Start listening for a dapp's proposal on a new pairing.
+    fn start(&mut self, start: Start) -> Result<()> {
+        match start {
+            Start::Pair(req) => self.pair(req),
+            Start::Pay { link, accounts } => {
+                let ctx = pay::PayContext {
+                    config: &self.pay,
+                    accounts: &accounts,
+                    opener: self.wallets,
+                    rpc: &self.rpc,
+                    tenderly: self.tenderly.as_ref(),
+                    ui: self.ui,
+                };
+                if !pay::pay(&link, ctx)? {
+                    self.ui.log("payment cancelled");
+                }
+                let _ = self.queue_wake.send(());
+                Ok(())
+            }
+        }
+    }
+
     fn pair(&mut self, req: PairRequest) -> Result<()> {
         let pairing = uri::parse_pairing_uri(&req.uri)?;
         let key = SymKey::from_hex(&pairing.sym_key)?;
@@ -1480,9 +1526,10 @@ impl Service<'_> {
                             opener: self.wallets,
                             rpc: &self.rpc,
                             tenderly: self.tenderly.as_ref(),
-                            verify: verify::Deferred::new(&self.verifier, evidence, &s.peer),
+                            verify: Some(verify::Deferred::new(&self.verifier, evidence, &s.peer)),
                             expiry: dapp_expiry,
                             asked: received,
+                            payment: false,
                             queue: Some(eth::QueueAccess { dir: self.store.dir(), wake: &wake }),
                             ui: self.ui,
                         };

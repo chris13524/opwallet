@@ -10,8 +10,9 @@ use clap::Command;
 
 /// Commands only one program has.
 // `queue` is the wallet's own: transactions wcapp sends wait in the
-// wallet's queue, chosen there when approving.
-const ONLY_OPWALLET: &[&str] = &["create", "verify", "queue"];
+// wallet's queue, chosen there when approving. `pay` pays a merchant's
+// WalletConnect Pay link from the wallet; a dapp has nothing to pay with.
+const ONLY_OPWALLET: &[&str] = &["create", "verify", "queue", "pay"];
 const ONLY_WCAPP: &[&str] = &[];
 
 /// Flags each program has everywhere, about how it reaches its keys.
@@ -41,6 +42,8 @@ const DIFFERENCES: &[(&str, &[&str], &[&str])] = &[
             "--tenderly-project",
             "--verify-url",
             "--no-verify",
+            "--pay-id",
+            "--pay-url",
         ],
         &["--chain", "--no-wait"],
     ),

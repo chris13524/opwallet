@@ -104,6 +104,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Queue { output, watch, interval, drop, send_now: None, chain } => {
             queue_command(&state_dir, output, watch, interval, drop, chain)
         }
+        Commands::Pay { name, link, serve: args } => pay(&store, vault, args, link, name),
         Commands::Connect { name, uri, serve: args } => {
             serve(&store, vault, &state_dir, args, Some((uri, name)))
         }
@@ -542,8 +543,75 @@ fn serve(
         verify_server: (!args.no_verify).then_some(args.verify_url),
         metadata: walletconnect::default_metadata(),
         exit_when_idle: plain,
+        pay: walletconnect::pay::PayConfig { app_id: args.pay_id, base_url: args.pay_url },
     };
     walletconnect::run(opts, sessions, initial, &wallets, ui.as_mut())
+}
+
+/// `opwallet pay`: pay a WalletConnect Pay link, no relay needed.
+fn pay(
+    store: &OpCli,
+    vault: Option<&str>,
+    args: ServeArgs,
+    link: Option<String>,
+    names: Vec<String>,
+) -> Result<()> {
+    use walletconnect::pay;
+    let rpc_overrides = walletconnect::parse_rpc_overrides(&args.rpc.rpc)?;
+    let tenderly = args
+        .tenderly_project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(walletconnect::tenderly::TenderlyProject::parse)
+        .transpose()?;
+    // A project ID is only needed for chains without an --rpc endpoint.
+    let project_id =
+        cli::project_id(args.relay.project_id, &[LEGACY_PROJECT_ID_VAR]).unwrap_or_default();
+    let stop = ui::install_ctrlc();
+    let mut ui: Box<dyn Ui> = if args.plain || !ui::interactive_terminal() {
+        Box::new(ui::PlainUi::new(stop))
+    } else {
+        Box::new(ui::Tui::new("WalletConnect Pay")?)
+    };
+    let link = match link.filter(|l| !l.trim().is_empty()) {
+        Some(l) => l,
+        None => match ui.input("Paste the WalletConnect Pay link")? {
+            Some(l) if !l.trim().is_empty() => l,
+            _ => bail!("no payment link given"),
+        },
+    };
+    let link = link.trim().trim_matches(['"', '\'', '<', '>']).to_string();
+    if !pay::is_pay_link(&link) {
+        bail!("not a WalletConnect Pay link (https://pay.walletconnect.com/...)");
+    }
+    let wallets = OpWallets::new(store, vault);
+    let accounts = walletconnect::choose_accounts(
+        ui.as_mut(),
+        &wallets,
+        &names,
+        "Select the wallet(s) to pay from",
+    )?;
+    if accounts.is_empty() {
+        bail!("no wallets selected");
+    }
+    let rpc = walletconnect::eth::RpcClient::new(&project_id, rpc_overrides);
+    let config = pay::PayConfig { app_id: args.pay_id, base_url: args.pay_url };
+    let paid = pay::pay(
+        &link,
+        pay::PayContext {
+            config: &config,
+            accounts: &accounts,
+            opener: &wallets,
+            rpc: &rpc,
+            tenderly: tenderly.as_ref(),
+            ui: ui.as_mut(),
+        },
+    )?;
+    drop(ui);
+    if !paid {
+        bail!("payment cancelled");
+    }
+    Ok(())
 }
 
 fn sessions(state_dir: &std::path::Path, output: OutputArgs) -> Result<()> {
